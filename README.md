@@ -82,6 +82,28 @@ This exposes:
 /api/v1/services/ping/echo/hello
 ```
 
+### Optional: let the Vite plugin wire it up
+
+Without the plugin, every service must be imported somewhere, for example in `hooks.server.ts`, and added to `App.Services` by hand. The plugin does both:
+
+```ts
+// vite.config.ts
+import { sveltekit } from '@sveltejs/kit/vite';
+import { serviceManager } from '@sourceregistry/sveltekit-service-manager/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+    plugins: [sveltekit(), serviceManager()],
+});
+```
+
+```ts
+// src/hooks.server.ts
+import 'virtual:service-manager'; // registers every src/lib/server/services/**/*.service.{ts,js}
+```
+
+The plugin writes `App.Services` for each discovered service to `src/service-manager.d.ts`. With it, you can drop the hand-written `App.Services` entries and the `export type PingService` lines. See [Vite Plugin](#vite-plugin).
+
 ---
 
 ## Core API
@@ -506,6 +528,22 @@ Security-sensitive behavior:
 
 ---
 
+## Vite Plugin
+
+`@sourceregistry/sveltekit-service-manager/vite` exports `serviceManager(options?)`:
+
+| Option | Default | |
+| --- | --- | --- |
+| `services` | `'src/lib/server/services/**/*.service.{ts,js}'` | Globs (relative to the Vite root) for service modules. Each module's default export must be `registerService(...)` or `ServiceManager.Load(...)`. |
+| `types` | `'src/service-manager.d.ts'` | Where to write the generated `App.Services` declarations, or `false` to skip them. |
+
+It provides two things:
+
+- **`virtual:service-manager`.** Importing it eagerly imports every matched service module, so services register at startup and new files are picked up automatically.
+- **Generated types.** For each service, it reads the literal `name` (the first `name: '...'` after `defineService(`) and declares `App.Services[name]` as the exact type of the module's default export. The file is rewritten on `vite dev`/`build`/`vitest` start and whenever files change during dev. Services whose name isn't a string literal are skipped with a warning; declare those by hand.
+
+Commit the generated file, or run a dev server, build or test before `svelte-check`. `svelte-kit sync` does not run Vite plugins.
+
 ## Node Adapters
 
 ### `WebProxyServer` (formerly `Proxy`)
@@ -613,6 +651,10 @@ ServiceRoutes<Name>
 ServiceRequestOptions<Route>
 fillServicePath(pattern, params)
 toServiceSearch(query)
+
+// Vite plugin (@sourceregistry/sveltekit-service-manager/vite)
+serviceManager(options?)
+'virtual:service-manager'
 
 // Node adapters
 WebProxyServer

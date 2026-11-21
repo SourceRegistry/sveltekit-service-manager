@@ -1,7 +1,7 @@
 // See https://svelte.dev/docs/kit/types#app.d.ts
 // for information about these interfaces
 
-import type {PingService} from "../tests/services/ping.service.js";
+// App.Services is generated into src/service-manager.d.ts by the serviceManager() Vite plugin.
 
 declare global {
     namespace App {
@@ -10,10 +10,6 @@ declare global {
         // interface PageData {}
         // interface PageState {}
         // interface Platform {}
-
-        interface Services {
-            ping: PingService
-        }
     }
 }
 
