@@ -340,6 +340,45 @@ const ping = Service('ping');
 const result = await ping.call('/health');
 ```
 
+### Typed client
+
+If a service's router is built by **chaining** (`Router().GET(...).POST(...)`) and the service is declared in `App.Services`, the client is typed end to end. `get`, `post`, `put`, `patch` and `delete` only accept that service's route patterns. Params, query and body are checked against the route and its schemas, and the result has the route's return type:
+
+```ts
+// src/lib/server/services/users.service.ts
+const router = Router()
+    .GET('/users/[id]', ({ params }) => json({ id: params.id, name: 'Ada' }))
+    .POST('/users', { body: v.object({ name: v.string() }) }, ({ body }) => createUser(body));
+
+const service = defineService({ name: 'users', route: router });
+export type UsersService = typeof service;
+export default registerService(service, import.meta);
+```
+
+```ts
+// in a component or universal load
+import { Service } from '@sourceregistry/sveltekit-service-manager/client';
+
+const users = Service('users');
+
+const user = await users.get('/users/[id]', { params: { id: '42' } });
+//    ^? { id: string; name: string }
+
+await users.post('/users', { body: { name: 'Grace' } });
+// @ts-expect-error: body.name must be a string
+await users.post('/users', { body: { name: 1 } });
+```
+
+- Paths are route patterns. `params` fill them in, URI-encoded. An optional `[[param]]` that is absent drops its segment.
+- `query` takes an object; arrays become repeated keys.
+- `init` passes extra `fetch` options such as `headers` or `signal`.
+- Results are read like in `call()`: JSON parsed, action data decoded, text, or `undefined` for `204`. Non-2xx responses reject with `ServiceError`. A schema validation failure is a `400` whose `data` contains the issues.
+- Routes nested with `.use(prefix, child)` appear under their prefix, and `.action()` routes appear as `post` routes.
+
+Types only flow through chained calls. A router built with separate statements (`router.GET(...); router.POST(...);`) still works at runtime, but its client falls back to untyped methods (`any` results, any path).
+
+Plain data and `json()` responses are JSON-serialized, so a `Date` arrives as a string. Use `Action.success()` when you need devalue types (`Date`, `Map`, `Set`, `BigInt`) to survive the trip.
+
 #### Route building
 
 ```ts
@@ -540,9 +579,13 @@ ServiceEndpoint
 ServiceEndpointHandlers
 
 // Client
-Service(name, config?)
+Service(name, config?)          // .get/.post/.put/.patch/.delete typed from App.Services
 ServiceError
 PublicServices
+ServiceRoutes<Name>
+ServiceRequestOptions<Route>
+fillServicePath(pattern, params)
+toServiceSearch(query)
 
 // Node adapters
 WebProxyServer

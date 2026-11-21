@@ -1,5 +1,6 @@
 import * as public_env from "$app/env/public";
 import {parse as devalueParse} from "devalue";
+import type {RouteDefs} from "../server/index.js";
 
 // SvelteKit 3 only exposes env vars declared in the app's `src/env.ts`.
 // Consumers that want to override the entrypoint declare `PUBLIC_SERVICE_ENTRYPOINT` there with `public: true`.
@@ -21,6 +22,149 @@ export type ServiceRouteOptions = Partial<{
  * `URLSearchParams`, `ArrayBuffer`, streams, strings) is passed to `fetch` untouched.
  */
 export type ServiceRequestBody = Record<string, unknown> | unknown[] | BodyInit | null;
+
+/** Query values accepted by the typed client methods. */
+export type ServiceQueryInput =
+    | URLSearchParams
+    | Record<string, string | number | boolean | null | undefined | ReadonlyArray<string | number | boolean>>;
+
+/**
+ * Route map of a public service, read from its `ServiceRouter` type in `App.Services`.
+ * Routers built by chaining (`Router().GET(...).POST(...)`) carry their routes; others give `{}`.
+ */
+export type ServiceRoutes<N> = 0 extends (1 & N)
+    ? any
+    : N extends keyof App.Services
+        ? App.Services[N] extends { route?: infer R }
+            ? NonNullable<R> extends { readonly '~types'?: { readonly routes: infer D } }
+                ? (D extends RouteDefs ? D : {})
+                : {}
+            : {}
+        : {};
+
+type ClientMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+/** Paths registered for a method, e.g. `'/users/[id]'`. */
+export type ServicePaths<R, M extends string> = {
+    [K in keyof R & string]: K extends `${M} ${infer P}` ? P : never
+}[keyof R & string];
+
+type RouteInfoFor<R, M extends string, P extends string> = `${M} ${P}` extends keyof R ? R[`${M} ${P}`] : never;
+
+type ParamsOption<I> = I extends { params: infer Params }
+    ? keyof Params extends never
+        ? { params?: Record<string, never> }
+        : {} extends Params ? { params?: Params } : { params: Params }
+    : {};
+
+type QueryOption<I> = I extends { query: infer Query }
+    ? [Query] extends [undefined]
+        ? { query?: ServiceQueryInput }
+        : {} extends Query ? { query?: Query } : { query: Query }
+    : {};
+
+type BodyOption<I> = I extends { body: infer Body }
+    ? [Body] extends [undefined]
+        ? { body?: ServiceRequestBody }
+        : { body: Body }
+    : {};
+
+/**
+ * Options for a typed request: path params, query, body (each typed from the route) and extra `fetch` init.
+ */
+export type ServiceRequestOptions<I> = ParamsOption<I> & QueryOption<I> & BodyOption<I> & {
+    init?: Omit<RequestInit, 'body' | 'method'>;
+};
+
+type RequestArgs<I> = {} extends ServiceRequestOptions<I>
+    ? [options?: ServiceRequestOptions<I>]
+    : [options: ServiceRequestOptions<I>];
+
+type RouteResult<I> = I extends { output: infer O } ? O : unknown;
+
+/** A typed request method (`get`, `post`, ...) for one HTTP method. */
+export interface TypedServiceMethod<R, M extends ClientMethod> {
+    <P extends ServicePaths<R, M>>(
+        path: P,
+        ...args: RequestArgs<RouteInfoFor<R, M, P>>
+    ): Promise<RouteResult<RouteInfoFor<R, M, P>>>;
+}
+
+/** Untyped fallback for services whose routes are not known at the type level. */
+export interface LooseServiceMethod {
+    <R = any>(
+        path: `/${string}`,
+        options?: {
+            params?: Record<string, string | number | undefined>;
+            query?: ServiceQueryInput;
+            body?: ServiceRequestBody;
+            init?: Omit<RequestInit, 'body' | 'method'>;
+        }
+    ): Promise<R>;
+}
+
+type IsLoose<R> = 0 extends (1 & R) ? true : [keyof R] extends [never] ? true : string extends keyof R ? true : false;
+
+/**
+ * Typed request methods of a service client. Paths use the route pattern
+ * (`'/users/[id]'`), with params passed separately and filled in for you.
+ */
+export type ServiceMethods<R> = {
+    [M in ClientMethod as Lowercase<M>]: IsLoose<R> extends true ? LooseServiceMethod : TypedServiceMethod<R, M>
+};
+
+/**
+ * Fill a route pattern (`/users/[id]/[[tab]]/[...rest]`) with params.
+ * Values are URI-encoded (rest params per segment); absent optional params drop their segment.
+ */
+export const fillServicePath = (pattern: string, params: Record<string, unknown> = {}): string => {
+    const out: string[] = [];
+    for (const segment of pattern.split('/').filter(Boolean)) {
+        let inner: string;
+        let optional = false;
+        let rest = false;
+        if (segment.startsWith('[[') && segment.endsWith(']]')) {
+            inner = segment.slice(2, -2);
+            optional = true;
+        } else if (segment.startsWith('[...') && segment.endsWith(']')) {
+            inner = segment.slice(4, -1);
+            rest = true;
+        } else if (segment.startsWith('[') && segment.endsWith(']')) {
+            inner = segment.slice(1, -1);
+        } else {
+            out.push(segment);
+            continue;
+        }
+
+        const name = inner.split('=')[0];
+        const value = params[name];
+        if (value === undefined || value === null || value === '') {
+            if (optional) continue;
+            throw new Error(`Missing route param "${name}" for '${pattern}'.`);
+        }
+        out.push(rest
+            ? String(value).split('/').map(encodeURIComponent).join('/')
+            : encodeURIComponent(String(value)));
+    }
+    return out.length ? `/${out.join('/')}` : '';
+};
+
+/**
+ * Serialize a query object. Arrays become repeated keys; `null`/`undefined` are skipped.
+ */
+export const toServiceSearch = (query?: ServiceQueryInput): string => {
+    if (!query) return '';
+    const search = query instanceof URLSearchParams ? new URLSearchParams(query) : new URLSearchParams();
+    if (!(query instanceof URLSearchParams)) {
+        for (const [key, value] of Object.entries(query)) {
+            if (value === undefined || value === null) continue;
+            if (Array.isArray(value)) for (const item of value) search.append(key, String(item));
+            else search.append(key, String(value));
+        }
+    }
+    const qs = search.toString();
+    return qs ? `?${qs}` : '';
+};
 
 const ACTION_RESULT_TYPES = new Set(['success', 'failure', 'redirect', 'error']);
 
@@ -118,7 +262,7 @@ export const publicBaseEntryPoint = env.PUBLIC_SERVICE_ENTRYPOINT ?? '/api/v1/se
  * @param config
  * @constructor
  */
-export const Service = (service: PublicServices, config: Partial<{
+export const Service = <N extends PublicServices>(service: N, config: Partial<{
     entryPoint: string,
     url: URL
     executor: typeof fetch,
@@ -167,7 +311,7 @@ export const Service = (service: PublicServices, config: Partial<{
         return new URL(resolvedRoute, requireUrl().origin).href;
     }
 
-    return ({
+    const client = ({
         get entryPoint() {
             return _entryPoint;
         },
@@ -216,4 +360,28 @@ export const Service = (service: PublicServices, config: Partial<{
             return await readBody(res) as R;
         }
     });
+
+    const typed = (method: ClientMethod) => (
+        path: string,
+        options: {
+            params?: Record<string, unknown>;
+            query?: ServiceQueryInput;
+            body?: ServiceRequestBody;
+            init?: Omit<RequestInit, 'body' | 'method'>;
+        } = {}
+    ) => client.call(
+        `${fillServicePath(path, options.params)}${toServiceSearch(options.query)}` as `/${string}`,
+        options.body,
+        {...options.init, method}
+    );
+
+    const methods = {
+        get: typed('GET'),
+        post: typed('POST'),
+        put: typed('PUT'),
+        patch: typed('PATCH'),
+        delete: typed('DELETE')
+    } as unknown as ServiceMethods<ServiceRoutes<N>>;
+
+    return Object.assign(client, methods);
 }
