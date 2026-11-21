@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { error as skError, redirect as skRedirect } from "@sveltejs/kit";
+import { error as skError, redirect as skRedirect, fail as skFail } from "@sveltejs/kit";
 
 // ✅ IMPORTANT: mock SvelteKit public env import used by client module
 vi.mock("$app/env/public", () => ({
@@ -8,6 +8,7 @@ vi.mock("$app/env/public", () => ({
 
 import {
     Router,
+    ServiceRouter,
     Action,
     ServiceManager,
     middleware,
@@ -409,6 +410,91 @@ describe("ServiceManager.Base + access control", () => {
 
         await expect(() => gateway.endpoint.POST(mockGatewayEvent({ service: name, method: "POST" }))).rejects.toMatchObject({ status: 405 });
         await expect(() => gateway.endpoint.GET(mockGatewayEvent({ service: noRoute, method: "GET" }))).rejects.toMatchObject({ status: 503 });
+    });
+});
+
+describe("SvelteKit integration", () => {
+    /**
+     * Mirrors `deserialize` from `$app/forms` (JSON.parse + devalue-parse of `data`) and the
+     * result classification `enhance` applies to a form submission response.
+     */
+    const enhanceResult = async (response: Response) => {
+        const text = await response.text();
+        const parsed = JSON.parse(text);
+        if (parsed.data) parsed.data = devalue.parse(parsed.data);
+        expect(["success", "failure", "redirect", "error"]).toContain(parsed.type);
+        if (parsed.type === "error" || parsed.type === "failure") parsed.status = response.status;
+        return parsed;
+    };
+
+    const formSubmit = (service: string, rest: string, form: FormData) => {
+        const event = mockGatewayEvent({ service, rest, method: "POST" });
+        event.request = new Request(event.url, {
+            method: "POST",
+            headers: { accept: "application/json", "x-sveltekit-action": "true" },
+            body: form
+        });
+        return event;
+    };
+
+    it("exposes a fallback handler on gateway and local endpoints", async () => {
+        const name = uid("fallback");
+        await loadService({ name, route: Router().USE("/x", ({ request }) => new Response(request.method)) });
+
+        const gateway = ServiceManager.Base(undefined, { accessKey: uid("gw") });
+        gateway.access(name as any);
+
+        expect(gateway.endpoint.fallback).toBe(gateway.endpoint.GET);
+        const res = await gateway.endpoint.fallback(mockGatewayEvent({ service: name, rest: "/x", method: "PATCH" }));
+        expect(await res.text()).toBe("PATCH");
+
+        const local = ServiceRouter.Local();
+        local.router.USE("/y", ({ request }) => new Response(`local-${request.method}`));
+        expect(local.endpoint.fallback).toBe(local.endpoint.GET);
+        const localRes = await local.endpoint.fallback(mockGatewayEvent({ service: "svc", rest: "/y", method: "PUT" }));
+        expect(await localRes.text()).toBe("local-PUT");
+    });
+
+    it("produces ActionResults that use:enhance understands", async () => {
+        const name = uid("forms");
+        await loadService({
+            name,
+            route: Router()
+                .action("/save", async ({ request }) => {
+                    const data = await request.formData();
+                    return { saved: data.get("title"), at: new Date(0) } as any;
+                })
+                .action("/invalid", async () => skFail(422, { field: "title" }) as any)
+                .action("/response", async () => Action.fail(409, { taken: true }))
+                .action("/boom", async () => {
+                    throw skError(418, { message: "teapot" });
+                })
+                .action("/away", async () => {
+                    throw skRedirect(303, "/next");
+                })
+        });
+
+        const gateway = ServiceManager.Base(undefined, { accessKey: uid("gw") });
+        gateway.access(name as any);
+
+        const form = new FormData();
+        form.set("title", "hello");
+
+        const success = await enhanceResult(await gateway.endpoint.fallback(formSubmit(name, "/save", form)));
+        expect(success).toMatchObject({ type: "success", status: 200, data: { saved: "hello" } });
+        expect(success.data.at).toBeInstanceOf(Date);
+
+        const failure = await enhanceResult(await gateway.endpoint.fallback(formSubmit(name, "/invalid", form)));
+        expect(failure).toEqual({ type: "failure", status: 422, data: { field: "title" } });
+
+        const passthrough = await enhanceResult(await gateway.endpoint.fallback(formSubmit(name, "/response", form)));
+        expect(passthrough).toEqual({ type: "failure", status: 409, data: { taken: true } });
+
+        const error = await enhanceResult(await gateway.endpoint.fallback(formSubmit(name, "/boom", form)));
+        expect(error).toMatchObject({ type: "error", status: 418, error: { message: "teapot" } });
+
+        const redirect = await enhanceResult(await gateway.endpoint.fallback(formSubmit(name, "/away", form)));
+        expect(redirect).toMatchObject({ type: "redirect", status: 303, location: "/next" });
     });
 });
 

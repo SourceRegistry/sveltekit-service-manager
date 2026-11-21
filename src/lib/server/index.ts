@@ -3,6 +3,7 @@ import {
     type Action as SVAction,
     type RequestEvent,
     type RequestHandler,
+    isActionFailure,
     isHttpError,
     isRedirect
 } from '@sveltejs/kit';
@@ -162,9 +163,9 @@ export interface ServiceEndpoint {
     access(...keys: (keyof App.Services)[]): void;
 
     /**
-     * SvelteKit RequestHandlers mapped by HTTP method.
+     * SvelteKit RequestHandlers mapped by HTTP method, plus `fallback` for all methods.
      */
-    readonly endpoint: Record<RequestMethods, RequestHandler>;
+    readonly endpoint: ServiceEndpointHandlers;
 }
 
 /**
@@ -228,6 +229,29 @@ export type ServiceLocalReturn<T extends keyof App.Services> = App.Services[T] e
     : App.Services[T] extends { local: infer L }
         ? L
         : ErrorMessage<`Service '${T}' does not have a local function defined`>;
+
+/**
+ * SvelteKit request handlers for every supported method, plus `fallback`.
+ *
+ * Export `fallback` to route every HTTP method through the handler:
+ * ```ts
+ * export const { fallback } = endpoint;
+ * ```
+ */
+export type ServiceEndpointHandlers = Record<RequestMethods, RequestHandler> & {
+    readonly fallback: RequestHandler;
+};
+
+const createEndpointHandlers = (handle: RequestHandler): ServiceEndpointHandlers => ({
+    GET: handle,
+    PUT: handle,
+    POST: handle,
+    DELETE: handle,
+    HEAD: handle,
+    PATCH: handle,
+    OPTIONS: handle,
+    fallback: handle
+});
 
 /**
  * Cache for compiled path regexes to avoid repeated parsing.
@@ -888,7 +912,10 @@ export class ServiceRouter {
      * Convert a SvelteKit Action result to a JSON response.
      */
     private formatActionResult(result: any): Response {
-        // NOTE: This mirrors your original behavior.
+        if (result instanceof Response) return result;
+        // SvelteKit's `fail(status, data)`
+        if (isActionFailure(result)) return Action.fail(result.status, (result.data ?? {}) as Record<string, any>);
+        // Plain `{ type: 'failure', status, data }` objects
         if (result?.type === 'failure' && 'status' in result && result.status) {
             return Action.fail(result.status, result.data);
         }
@@ -916,7 +943,7 @@ export class ServiceRouter {
     }
 
 
-    static Local(): { router: ServiceRouter; endpoint: Record<RequestMethods, RequestHandler> } {
+    static Local(): { router: ServiceRouter; endpoint: ServiceEndpointHandlers } {
         const router = new ServiceRouter();
         const handle: RequestHandler = async (event) => {
             try {
@@ -962,19 +989,9 @@ export class ServiceRouter {
             }
         };
 
-        const endpoint: Record<RequestMethods, RequestHandler> = {
-            GET: handle,
-            PUT: handle,
-            POST: handle,
-            DELETE: handle,
-            HEAD: handle,
-            PATCH: handle,
-            OPTIONS: handle
-        };
-
         return {
             router,
-            endpoint
+            endpoint: createEndpointHandlers(handle)
         }
     }
 
@@ -1267,15 +1284,7 @@ export class ServiceManager {
             }
         };
 
-        const endpoint: Record<RequestMethods, RequestHandler> = {
-            GET: handle,
-            PUT: handle,
-            POST: handle,
-            DELETE: handle,
-            HEAD: handle,
-            PATCH: handle,
-            OPTIONS: handle
-        };
+        const endpoint = createEndpointHandlers(handle);
 
         return {
             access: (...keys: (keyof App.Services)[]): void => {
@@ -1361,6 +1370,9 @@ export class ServiceManager {
 
 /**
  * Small JSON response helpers for service endpoints and actions.
+ *
+ * Bodies follow SvelteKit's `ActionResult` wire format, so service routes can be used as
+ * `<form action>` targets with `use:enhance`, and parsed with `deserialize` from `$app/forms`.
  */
 export const Action = {
     success: (code: number = 200, data?: Record<string, any>): Response =>
@@ -1389,9 +1401,14 @@ export const Action = {
             }
         ),
 
+    /**
+     * `error` carries the plain `App.Error` (what SvelteKit's `enhance`/`applyAction` read);
+     * `data` keeps the devalue-encoded copy for backwards compatibility.
+     */
     error: (code: number = 500, err: App.Error): Response =>
         new Response(
             JSON.stringify({
+                error: err,
                 data: stringify(err),
                 type: 'error',
                 status: code

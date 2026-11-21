@@ -40,7 +40,7 @@ const { endpoint, access } = ServiceManager.Base(undefined, {
     accessKey: 'api:v1',
 });
 
-export const { GET, POST, PUT, DELETE, PATCH, HEAD } = endpoint;
+export const { fallback } = endpoint;
 
 access('ping', 'users');
 ```
@@ -85,10 +85,12 @@ const { endpoint, access } = ServiceManager.Base(undefined, {
     accessKey: 'public',
 });
 
-export const { GET, POST, PUT, DELETE, PATCH, HEAD } = endpoint;
+export const { fallback } = endpoint;
 
 access('ping', 'status');
 ```
+
+`endpoint.fallback` handles every HTTP method, including `OPTIONS`. Per-method handlers (`endpoint.GET`, `endpoint.POST`, and so on) are still available if you want to expose only some methods.
 
 Use a stable `accessKey` for each gateway. Allow-lists are stored on the singleton service manager so they survive Vite HMR recreations.
 
@@ -128,6 +130,38 @@ export const router = Router()
 ```
 
 Supported methods: `GET`, `PUT`, `POST`, `DELETE`, `HEAD`, `PATCH`, `OPTIONS`. `USE(path, handler, methods?)` registers one handler for multiple methods.
+
+### Form actions and `use:enhance`
+
+`router.action(path, handler)` registers a POST handler that works like a SvelteKit form action. `Action.*` responses use SvelteKit's `ActionResult` wire format, so a service route can be the target of a form with `use:enhance`:
+
+```ts
+// service
+import { fail } from '@sveltejs/kit'; // kit's fail(status, data), not this package's fail(data, init)
+import { Router } from '@sourceregistry/sveltekit-service-manager';
+
+const router = Router().action('/todos', async ({ request }) => {
+    const data = await request.formData();
+    const title = data.get('title');
+    if (!title) return fail(400, { missing: true });
+    return { created: await createTodo(String(title)) };
+});
+```
+
+```svelte
+<script>
+    import { enhance } from '$app/forms';
+    import { Service } from '@sourceregistry/sveltekit-service-manager/client';
+
+    const todos = Service('todos');
+</script>
+
+<form method="POST" action={todos.route('/todos')} use:enhance>
+    <input name="title" />
+</form>
+```
+
+Returned data, `fail(...)`, thrown `error(...)` and `redirect(...)` all reach `enhance` and `applyAction` like they would from a `+page.server.ts` action. `deserialize` from `$app/forms` parses these responses too.
 
 ### Nested routers
 
