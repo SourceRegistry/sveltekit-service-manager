@@ -1,14 +1,10 @@
-import { ServiceManager } from '#lib/server/index.js'; //IMPORTANT Use: @sourceregistry/sveltekit-service-manager in production.
-
-const { endpoint, access } = ServiceManager.Base();
+import { createGateway } from '#lib/server/index.js'; //IMPORTANT Use: @sourceregistry/sveltekit-service-manager in production.
 
 /**
+ * Only the services listed in `access` are reachable through this gateway.
  * `fallback` routes every HTTP method (including OPTIONS) to the gateway.
- * Look for implementation in the $lib/server/services folder
  */
-export const { fallback } = endpoint;
-
-/**
- * This the services calls are restricted to only these services
- */
-access('ping');
+export const { fallback } = createGateway({
+    accessKey: 'api:v1',
+    access: ['ping']
+}).endpoint;

@@ -170,6 +170,31 @@ export interface ServiceEndpoint {
 }
 
 /**
+ * Resolves which service a gateway request targets.
+ */
+export type ServiceSelectorFn = (event: RequestEvent) => MaybePromise<Service>;
+
+/**
+ * Options for {@link ServiceManager.Base} / {@link createGateway}.
+ */
+export interface GatewayOptions {
+    /**
+     * Select the service from the request. Defaults to the `[service_name]` route param.
+     * See {@link ServiceManager.ServiceSelector}.
+     */
+    selector?: ServiceSelectorFn;
+    /**
+     * Stable key for this gateway's allow-list, so it survives HMR re-evaluation of the route module.
+     * Gateways sharing a key share an allow-list.
+     */
+    accessKey?: string;
+    /**
+     * Services reachable through this gateway. Equivalent to calling `access(...)` afterwards.
+     */
+    access?: ReadonlyArray<keyof App.Services>;
+}
+
+/**
  * Service definition used by {@link ServiceManager.Load}.
  */
 export interface Service<
@@ -1297,19 +1322,25 @@ export class ServiceManager {
      *
      * Example usage:
      * ```ts
-     * const { endpoint, access } = ServiceManager.Base();
-     * export const { GET, POST, PUT, DELETE, PATCH, HEAD } = endpoint;
-     * access('ping');
+     * const { endpoint } = ServiceManager.Base({ accessKey: 'api:v1', access: ['ping'] });
+     * export const { fallback } = endpoint;
      * ```
      *
-     * @param serviceSelector Select the service from params/query. Defaults to `[service_name]` param.
-     * @param options
+     * The legacy `Base(selector, options)` signature is still supported.
      */
+    static Base(options?: GatewayOptions): ServiceEndpoint;
     static Base(
-        serviceSelector: (event: RequestEvent) => MaybePromise<Service> =
-        ServiceManager.ServiceSelector.params('service_name'),
-        options?: { accessKey?: string }
+        serviceSelector?: ServiceSelectorFn,
+        options?: Omit<GatewayOptions, 'selector'>
+    ): ServiceEndpoint;
+    static Base(
+        selectorOrOptions?: ServiceSelectorFn | GatewayOptions,
+        maybeOptions?: Omit<GatewayOptions, 'selector'>
     ): ServiceEndpoint {
+        const options: GatewayOptions = typeof selectorOrOptions === 'function'
+            ? {...maybeOptions, selector: selectorOrOptions}
+            : {...maybeOptions, ...selectorOrOptions};
+        const serviceSelector = options.selector ?? ServiceManager.ServiceSelector.params('service_name');
         const instance = ServiceManager.instance;
 
         // Each call site gets its own isolated allowlist unless it opts into sharing
@@ -1321,6 +1352,10 @@ export class ServiceManager {
 
         // IMPORTANT: not a closure Set — it lives on the singleton
         const accessList = instance.getAccessList(key);
+        if (options.access) {
+            accessList.clear();
+            for (const name of options.access) accessList.add(name as string);
+        }
 
         const handle: RequestHandler = async (event) => {
             try {
@@ -1503,15 +1538,59 @@ export const Action = {
         )
 } as const;
 
-/** Export Router factory. */
+/** Create a new {@link ServiceRouter}. */
 export const Router = ServiceRouter.New;
-/** Export Service local caller. */
+
+/**
+ * Identity helper that infers a service's exact type (including its literal `name`),
+ * for use in `App.Services`.
+ *
+ * ```ts
+ * const service = defineService({ name: 'ping', route: router });
+ * export type PingService = typeof service;
+ * export default registerService(service, import.meta);
+ * ```
+ */
+export const defineService = <const S extends Service<string, any, any>>(service: S): S => service;
+
+/**
+ * Register a service (alias of {@link ServiceManager.Load}). Pass `import.meta` for Vite HMR.
+ */
+export const registerService: typeof ServiceManager.Load = (service, module) => ServiceManager.Load(service, module);
+
+/**
+ * Create gateway request handlers for a SvelteKit route (alias of {@link ServiceManager.Base}).
+ *
+ * ```ts
+ * // src/routes/api/v1/services/[service_name]/[...catch]/+server.ts
+ * export const { fallback } = createGateway({ accessKey: 'api:v1', access: ['ping'] }).endpoint;
+ * ```
+ */
+export const createGateway = (options?: GatewayOptions): ServiceEndpoint => ServiceManager.Base(options);
+
+/**
+ * Call a service's `local` function, or read its `local` value, in-process
+ * (alias of {@link ServiceManager.Internal}).
+ */
+export const callService = ServiceManager.Internal;
+
+/**
+ * Call a service's `local` function in-process.
+ * @deprecated Use {@link callService}. The `Service` value export collides with the `Service` type.
+ */
 export const Service = ServiceManager.Internal;
 /** Export default service entrypoint. */
 export const EntryPoint = ServiceManager.EntryPoint;
-/** Export WebHTTPServer helper. */
+
+export {WebHTTPServer, WebProxyServer};
+
+/**
+ * @deprecated Use {@link WebHTTPServer}.
+ */
 export const Server = WebHTTPServer;
-/** Export WebProxyServer helper. */
+/**
+ * @deprecated Use {@link WebProxyServer}. `Proxy` shadows the global `Proxy` constructor.
+ */
 export const Proxy = WebProxyServer;
 /** Export middleware helper. */
 export const middleware = mWare;
@@ -1519,4 +1598,5 @@ export const middleware = mWare;
 export {fail, error, json, text, html, file, isHttpErrorLike, isRedirectLike, createRequestEvent, controlFlowToResponse} from './helpers/index.js';
 export type * from './helpers/index.js';
 
-export type Server = InstanceType<typeof Server>;
+/** @deprecated Use `WebHTTPServer`. */
+export type Server = InstanceType<typeof WebHTTPServer>;

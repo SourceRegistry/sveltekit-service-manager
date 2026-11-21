@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, expectTypeOf, beforeEach, afterEach, vi } from "vitest";
 import { error as skError, redirect as skRedirect, fail as skFail } from "@sveltejs/kit";
 
 // ✅ IMPORTANT: mock SvelteKit public env import used by client module
@@ -20,7 +20,13 @@ import {
     fail,
     error,
     file,
-    createRequestEvent
+    createRequestEvent,
+    createGateway,
+    defineService,
+    registerService,
+    callService,
+    WebHTTPServer,
+    WebProxyServer
 } from "../src/lib/server/index.js";
 
 import { Service as ClientService, ServiceError } from "../src/lib/client/index.js";
@@ -596,6 +602,58 @@ describe("testing utilities", () => {
 
         expect(ServiceManager.Registered).toEqual([]);
         expect(cleaned).toBe(2);
+    });
+});
+
+describe("ergonomic API aliases", () => {
+    it("createGateway() takes an options object with an initial allow-list", async () => {
+        const name = uid("gw-opts");
+        const hidden = uid("gw-hidden");
+        await loadService({ name, route: Router().GET("/x", () => new Response("ok")) });
+        await loadService({ name: hidden, route: Router().GET("/x", () => new Response("no")) });
+
+        const { endpoint, access } = createGateway({ accessKey: uid("gw"), access: [name as any] });
+
+        expect(await (await endpoint.fallback(mockGatewayEvent({ service: name, rest: "/x" }))).text()).toBe("ok");
+        await expect(() => endpoint.fallback(mockGatewayEvent({ service: hidden, rest: "/x" }))).rejects.toMatchObject({ status: 403 });
+
+        access(hidden as any);
+        expect(await (await endpoint.fallback(mockGatewayEvent({ service: hidden, rest: "/x" }))).text()).toBe("no");
+    });
+
+    it("ServiceManager.Base() accepts an options object with a selector", async () => {
+        const name = uid("base-opts");
+        await loadService({ name, route: Router().GET("/x", () => new Response("query")) });
+
+        const { endpoint } = ServiceManager.Base({
+            selector: ServiceManager.ServiceSelector.query("svc"),
+            accessKey: uid("gw"),
+            access: [name as any]
+        });
+
+        const event = mockGatewayEvent({ service: "ignored", rest: "/x" });
+        event.url.searchParams.set("svc", name);
+        expect(await (await endpoint.GET(event)).text()).toBe("query");
+    });
+
+    it("defineService() keeps the literal name and local signature", async () => {
+        const name = uid("define");
+        const service = defineService({
+            name: "typed",
+            local: (a: number, b: number) => a + b
+        });
+
+        expectTypeOf(service.name).toEqualTypeOf<"typed">();
+        expectTypeOf(service.local).parameters.toEqualTypeOf<[number, number]>();
+
+        loaded.push(name);
+        await registerService({ ...service, name });
+        expect((callService as any)(name, 2, 3)).toBe(5);
+    });
+
+    it("exports the Node adapters under their real names", () => {
+        expect(WebHTTPServer).toBe(Server);
+        expect(WebProxyServer).toBe(Proxy);
     });
 });
 

@@ -34,31 +34,45 @@ In this repository examples may import from `#lib/server/index.js`. In applicati
 
 ```ts
 // src/routes/api/v1/services/[service_name]/[...catch]/+server.ts
-import { ServiceManager } from '@sourceregistry/sveltekit-service-manager';
+import { createGateway } from '@sourceregistry/sveltekit-service-manager';
 
-const { endpoint, access } = ServiceManager.Base(undefined, {
+const { endpoint } = createGateway({
     accessKey: 'api:v1',
+    access: ['ping', 'users'],
 });
 
 export const { fallback } = endpoint;
-
-access('ping', 'users');
 ```
 
 ```ts
 // src/lib/server/services/ping.service.ts
-import { Action, Router, ServiceManager, type Service } from '@sourceregistry/sveltekit-service-manager';
+import { Action, Router, defineService, registerService } from '@sourceregistry/sveltekit-service-manager';
 
 const router = Router()
     .GET('/health', () => Action.success(200, { ok: true }))
     .GET('/echo/[message]', ({ params }) => Action.success(200, { message: params.message }));
 
-const service = {
+const service = defineService({
     name: 'ping',
     route: router,
-} satisfies Service<'ping'>;
+});
 
-export default ServiceManager.Load(service, import.meta);
+export type PingService = typeof service;
+
+export default registerService(service, import.meta);
+```
+
+```ts
+// src/app.d.ts
+import type { PingService } from '$lib/server/services/ping.service';
+
+declare global {
+    namespace App {
+        interface Services {
+            ping: PingService;
+        }
+    }
+}
 ```
 
 This exposes:
@@ -74,21 +88,27 @@ This exposes:
 
 Import server utilities from `@sourceregistry/sveltekit-service-manager` or `@sourceregistry/sveltekit-service-manager/server`.
 
-### `ServiceManager.Base`
+### `createGateway` / `ServiceManager.Base`
 
 Creates SvelteKit request handlers for a gateway route. The default selector reads `event.params.service_name`, which matches `[service_name]`.
 
 ```ts
-import { ServiceManager } from '@sourceregistry/sveltekit-service-manager';
+import { createGateway, ServiceManager } from '@sourceregistry/sveltekit-service-manager';
 
-const { endpoint, access } = ServiceManager.Base(undefined, {
+const { endpoint, access } = createGateway({
     accessKey: 'public',
+    access: ['ping', 'status'],
+    // optional: pick the service from somewhere else
+    selector: ServiceManager.ServiceSelector.query('service'),
 });
 
 export const { fallback } = endpoint;
 
-access('ping', 'status');
+// later, replace the allow-list
+access('ping');
 ```
+
+`createGateway(options)` and `ServiceManager.Base(options)` do the same thing. The older `ServiceManager.Base(selector, { accessKey })` signature still works.
 
 `endpoint.fallback` handles every HTTP method, including `OPTIONS`. Per-method handlers (`endpoint.GET`, `endpoint.POST`, and so on) are still available if you want to expose only some methods.
 
@@ -96,22 +116,25 @@ Use a stable `accessKey` for each gateway. Allow-lists are stored on the singlet
 
 Requests for unknown services and blocked services both fail as inaccessible. This avoids exposing which service names are registered.
 
-### `ServiceManager.Load`
+### `defineService` / `registerService`
 
-Registers a service definition and wires Vite HMR cleanup when `import.meta` is passed.
+`defineService` is an identity helper. It infers the service's exact type, including the literal `name` and the `local` signature, for `App.Services`. `registerService` (the same as `ServiceManager.Load`) registers the service and wires Vite HMR cleanup when `import.meta` is passed.
 
 ```ts
-import { ServiceManager, Router } from '@sourceregistry/sveltekit-service-manager';
+import { Router, defineService, registerService } from '@sourceregistry/sveltekit-service-manager';
 
-const service = {
+const service = defineService({
     name: 'users',
     route: Router().GET('/me', ({ locals }) => Response.json({ user: locals.user })),
+    local: (id: string) => db.users.find(id),
     cleanup: async () => {
         // close timers, workers, sockets, or pools owned by this service
     },
-};
+});
 
-export default ServiceManager.Load(service, import.meta);
+export type UsersService = typeof service;
+
+export default registerService(service, import.meta);
 ```
 
 During HMR, `cleanup()` runs, router routes are reset, the old service is unregistered, and the updated module can register fresh handlers.
@@ -217,17 +240,17 @@ export const route = middleware(
 
 Only real SvelteKit HTTP errors and redirects are treated as framework control flow. Other thrown values go through middleware error handlers or are rethrown.
 
-### `Service`
+### `callService`
 
-Calls a service-local function or returns a local value without HTTP.
+Calls a service-local function, or returns a local value, without HTTP.
 
 ```ts
-import { Service } from '@sourceregistry/sveltekit-service-manager';
+import { callService } from '@sourceregistry/sveltekit-service-manager';
 
-const user = await Service('users', 'current');
+const user = await callService('users', '42');
 ```
 
-The call is typed through `App.Services`.
+The call is typed through `App.Services`. `ServiceManager.Internal` and the deprecated `Service` value export are the same function.
 
 ---
 
@@ -350,18 +373,18 @@ Security-sensitive behavior:
 
 ## Node Adapters
 
-### `Proxy`
+### `WebProxyServer` (formerly `Proxy`)
 
 Runs a Node-style request listener, such as an Express app, inside a Fetch/SvelteKit service route.
 
 ```ts
 import express from 'express';
-import { Proxy } from '@sourceregistry/sveltekit-service-manager';
+import { WebProxyServer } from '@sourceregistry/sveltekit-service-manager';
 
 const app = express();
 app.get('/hello', (_req, res) => res.json({ hello: 'world' }));
 
-const proxy = new Proxy(app);
+const proxy = new WebProxyServer(app);
 
 export const service = {
     name: 'express-demo',
@@ -369,16 +392,16 @@ export const service = {
 };
 ```
 
-### `Server`
+### `WebHTTPServer` (formerly `Server`)
 
 Runs a `Router` or request handler as a standalone HTTP/HTTPS server.
 
 ```ts
-import { Router, Server } from '@sourceregistry/sveltekit-service-manager';
+import { Router, WebHTTPServer } from '@sourceregistry/sveltekit-service-manager';
 
 const router = Router().GET('/health', () => new Response('ok'));
 
-new Server(
+new WebHTTPServer(
     {
         router,
         origin: 'https://api.example.com',
@@ -414,12 +437,15 @@ Standalone server hardening:
 
 ```ts
 // Gateway and service management
-ServiceManager.Base(selector?, options?)
-ServiceManager.Load(service, importMeta?)
+createGateway(options?)                  // = ServiceManager.Base(options?)
+defineService(service)
+registerService(service, importMeta?)    // = ServiceManager.Load
+callService(name, ...args)               // = ServiceManager.Internal
 ServiceManager.Reload(name)
 ServiceManager.Reset()
 ServiceManager.Registered
-ServiceManager.Internal(name, ...args)
+GatewayOptions
+ServiceSelectorFn
 
 // Router
 Router()
@@ -435,6 +461,7 @@ Service<T, Args, Local>
 ServiceHandler<Params, RouteId>
 ServiceRequestEvent<Params, RouteId>
 ServiceEndpoint
+ServiceEndpointHandlers
 
 // Client
 Service(name, config?)
@@ -442,8 +469,9 @@ ServiceError
 PublicServices
 
 // Node adapters
-Proxy
-Server
+WebProxyServer
+WebHTTPServer
+createRequestEvent(request, options?)
 ```
 
 ---
@@ -452,14 +480,15 @@ Server
 
 ### Server
 
+- `createGateway`, `defineService`, `registerService`, `callService`
 - `ServiceManager`
 - `ServiceRouter` / `Router`
-- `Service` for internal calls
 - `Action`
 - `middleware`
-- `Server`
-- `Proxy`
+- `WebHTTPServer`, `WebProxyServer`, `createRequestEvent`
 - `json`, `text`, `html`, `file`, `fail`, `error`
+
+Deprecated aliases, to be removed in the next major: `Service` (use `callService`), `Server` (use `WebHTTPServer`), `Proxy` (use `WebProxyServer`).
 
 ### Client
 
