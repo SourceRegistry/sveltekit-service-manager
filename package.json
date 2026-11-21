@@ -14,7 +14,7 @@
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test": "vitest run",
 		"test:coverage": "vitest run --coverage",
-		"docs:build": "typedoc src/lib/client/index.ts src/lib/server/index.ts src/lib/vite/index.ts src/lib/index.ts --out generated/docs --name \"sveltekit-service-manager\" --theme default --excludePrivate --excludeProtected --entryPointStrategy expand"
+		"docs:build": "typedoc src/lib/client/index.ts src/lib/server/index.ts src/lib/vite/index.ts src/lib/openapi/index.ts src/lib/index.ts --out generated/docs --name \"sveltekit-service-manager\" --theme default --excludePrivate --excludeProtected --entryPointStrategy expand"
 	},
 	"files": [
 		"dist",
@@ -44,6 +44,10 @@
 		"./vite": {
 			"types": "./dist/vite/index.d.ts",
 			"import": "./dist/vite/index.js"
+		},
+		"./openapi": {
+			"types": "./dist/openapi/index.d.ts",
+			"import": "./dist/openapi/index.js"
 		}
 	},
 	"peerDependencies": {

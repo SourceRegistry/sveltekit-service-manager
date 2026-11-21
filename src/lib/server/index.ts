@@ -229,6 +229,8 @@ export interface Route<Path extends string> {
     readonly paramNames: ReadonlyArray<string>;
     readonly params: ReadonlyArray<CompiledParam>;
     readonly handler: RouteHandler<Path, any, any, any>;
+    /** Schemas the route validates with (used for docs such as OpenAPI). */
+    readonly schemas?: RouteSchemas;
     readonly method: RequestMethods;
     readonly isCatchAll: boolean;
     readonly isOptional: boolean;
@@ -952,7 +954,8 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
      */
     private register(method: RequestMethods, path: string, schemasOrHandler: any, maybeHandler?: any): any {
         if (typeof schemasOrHandler === 'function') return this.addHandler(method, path, schemasOrHandler);
-        return this.addHandler(method, path, withSchemas(schemasOrHandler as RouteSchemas, maybeHandler));
+        const schemas = schemasOrHandler as RouteSchemas;
+        return this.addHandler(method, path, withSchemas(schemas, maybeHandler), false, schemas);
     }
 
     /**
@@ -962,7 +965,8 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
         method: RequestMethods,
         path: Path,
         handler: RouteHandler<Path, any, any, any>,
-        isAction: boolean = false
+        isAction: boolean = false,
+        schemas?: RouteSchemas
     ): this {
         const {regex, params, paramNames, isCatchAll, isOptional, priority} = compilePattern(path, 'route');
 
@@ -973,6 +977,7 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
             params,
             paramNames,
             handler,
+            schemas,
             isAction,
             isCatchAll,
             isOptional,

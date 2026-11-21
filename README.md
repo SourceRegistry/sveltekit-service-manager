@@ -544,6 +544,29 @@ It provides two things:
 
 Commit the generated file, or run a dev server, build or test before `svelte-check`. `svelte-kit sync` does not run Vite plugins.
 
+## OpenAPI
+
+`@sourceregistry/sveltekit-service-manager/openapi` builds an OpenAPI 3.1 document from service routers:
+
+```ts
+// src/routes/api/v1/openapi.json/+server.ts
+import { openAPIHandler } from '@sourceregistry/sveltekit-service-manager/openapi';
+import { toJsonSchema } from '@valibot/to-json-schema'; // only needed for libraries without Standard JSON Schema
+
+export const GET = openAPIHandler({
+    info: { title: 'My API', version: '1.0.0' },
+    services: ['users', 'billing'], // registered names or service definitions; list only public ones
+    entryPoint: '/api/v1/services',  // default
+    toJSONSchema: (schema) => toJsonSchema(schema as any),
+});
+```
+
+`createOpenAPIDocument(options)` returns the same document as an object, for example to write it to disk at build time.
+
+- **Paths and methods** come from each `ServiceRouter`, including nested routers. Path params are listed as `{param}`. An optional `[[param]]` produces two paths, one with and one without the segment. Services whose `route` is not a `ServiceRouter` are skipped.
+- **Query params and request bodies** come from route schemas. A schema's own [Standard JSON Schema](https://standardschema.dev) support is used when present (Zod 4.2+, ArkType). Otherwise the `toJSONSchema` converter runs, and without a converter the schema is `{}`. Validated routes also document the `400` validation error response.
+- **Response bodies are not described yet.**
+
 ## Node Adapters
 
 ### `WebProxyServer` (formerly `Proxy`)
@@ -655,6 +678,10 @@ toServiceSearch(query)
 // Vite plugin (@sourceregistry/sveltekit-service-manager/vite)
 serviceManager(options?)
 'virtual:service-manager'
+
+// OpenAPI (@sourceregistry/sveltekit-service-manager/openapi)
+createOpenAPIDocument(options)
+openAPIHandler(options)
 
 // Node adapters
 WebProxyServer
