@@ -417,11 +417,14 @@ Standalone server hardening:
 ServiceManager.Base(selector?, options?)
 ServiceManager.Load(service, importMeta?)
 ServiceManager.Reload(name)
+ServiceManager.Reset()
+ServiceManager.Registered
 ServiceManager.Internal(name, ...args)
 
 // Router
 Router()
 ServiceRouter
+router.request(input, init?)
 RouteHandler<Path>
 PreRouteHandler
 PostRouteHandler
@@ -466,7 +469,39 @@ Server
 
 ---
 
-## Testing
+## Testing Your Services
+
+`router.request(input, init?)` runs a request through a router without SvelteKit. `input` can be a path, a `URL` or a `Request`:
+
+```ts
+import { describe, it, expect, afterEach } from 'vitest';
+import { ServiceManager } from '@sourceregistry/sveltekit-service-manager';
+import { router } from '$lib/server/services/users.service';
+
+afterEach(() => ServiceManager.Reset());
+
+it('returns the current user', async () => {
+    const res = await router.request('/me', {
+        headers: { cookie: 'session=abc' },
+        locals: { user: { id: '1' } },
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ user: { id: '1' } });
+});
+```
+
+- Thrown `error()` and `redirect()` become responses, like they do in SvelteKit endpoints.
+- `event.setHeaders()` and `event.cookies.set()` end up on the returned response.
+- `locals` and `platform` accept a value or a factory function.
+
+`ServiceManager.Reset()` unregisters every service and runs each `cleanup()`, so tests don't share state through the singleton. `ServiceManager.Registered` lists the registered service names.
+
+To test plain handlers, `createRequestEvent(request, options?)` builds a standalone SvelteKit-like `RequestEvent`.
+
+---
+
+## Development
 
 ```sh
 npm test

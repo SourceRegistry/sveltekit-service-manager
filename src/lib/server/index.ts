@@ -12,6 +12,7 @@ import {stringify} from 'devalue';
 import {WebHTTPServer} from './helpers/WebHTTPServer.js';
 import {WebProxyServer} from './helpers/WebProxyServer.js';
 import {middleware as mWare} from './helpers/middleware.js';
+import {controlFlowToResponse, createRequestEvent, type CreateRequestEventOptions} from './helpers/event.js';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -589,6 +590,55 @@ export class ServiceRouter {
         this.nestedSorted = true;
 
         return this;
+    }
+
+    /**
+     * Dispatch a request through this router without SvelteKit — handy for unit tests.
+     *
+     * - `input` may be a path (`'/users/42'`), a URL or a `Request`.
+     * - Thrown `error()`/`redirect()` become Responses (JSON body / `Location` header), like SvelteKit endpoints.
+     * - Headers from `event.setHeaders()` and cookies from `event.cookies.set()` are applied to the response.
+     *
+     * ```ts
+     * const res = await router.request('/users/42', { locals: { user } });
+     * expect(res.status).toBe(200);
+     * ```
+     */
+    public async request(
+        input: string | URL | Request,
+        init: RequestInit & Omit<CreateRequestEventOptions, 'onSetHeader' | 'onSetCookie'> & {
+            /** Origin used to resolve path inputs. Defaults to `http://localhost`. */
+            origin?: string;
+        } = {}
+    ): Promise<Response> {
+        const {locals, platform, params, fetch: fetchImpl, getClientAddress, origin = 'http://localhost', ...requestInit} = init;
+        const request = input instanceof Request
+            ? new Request(input, requestInit)
+            : new Request(new URL(String(input), origin), requestInit);
+
+        const created = createRequestEvent(request, {locals, platform, params, fetch: fetchImpl, getClientAddress});
+        const {event} = created;
+
+        let response: Response;
+        try {
+            response = await this.handle(Object.defineProperty({
+                ...event,
+                route: {
+                    id: null,
+                    base: '',
+                    service: event.url.pathname,
+                    serviceURL: event.url,
+                    baseURL: new URL('/', event.url),
+                    originalURL: new URL(event.url)
+                }
+            }, 'locals', {get: () => event.locals, enumerable: true}) as unknown as ServiceRequestEvent);
+        } catch (err) {
+            const controlFlow = controlFlowToResponse(err);
+            if (!controlFlow) throw err;
+            response = controlFlow;
+        }
+
+        return created.finalize(response);
     }
 
     /**
@@ -1179,6 +1229,26 @@ export class ServiceManager {
 
 
     /**
+     * Unregister every service, running each `cleanup()` and resetting `ServiceRouter` routes.
+     *
+     * Intended for test isolation, since the registry is a process-wide singleton.
+     * Gateway allow-lists are left untouched (they belong to the gateways, not the registry).
+     */
+    static async Reset(): Promise<void> {
+        const instance = ServiceManager.instance;
+        await Promise.all([...instance.services.keys()].map((name) => ServiceManager.Reload(name)));
+        instance.services.clear();
+        instance.loadingPromises.clear();
+    }
+
+    /**
+     * Names of the currently registered services.
+     */
+    static get Registered(): string[] {
+        return [...ServiceManager.instance.services.keys()];
+    }
+
+    /**
      * Helpers to select a service name from params or querystring.
      */
     static readonly ServiceSelector = {
@@ -1446,7 +1516,7 @@ export const Proxy = WebProxyServer;
 /** Export middleware helper. */
 export const middleware = mWare;
 
-export {fail, error, json, text, html, file, isHttpErrorLike, isRedirectLike} from './helpers/index.js';
+export {fail, error, json, text, html, file, isHttpErrorLike, isRedirectLike, createRequestEvent, controlFlowToResponse} from './helpers/index.js';
 export type * from './helpers/index.js';
 
 export type Server = InstanceType<typeof Server>;

@@ -19,7 +19,8 @@ import {
     html,
     fail,
     error,
-    file
+    file,
+    createRequestEvent
 } from "../src/lib/server/index.js";
 
 import { Service as ClientService, ServiceError } from "../src/lib/client/index.js";
@@ -495,6 +496,106 @@ describe("SvelteKit integration", () => {
 
         const redirect = await enhanceResult(await gateway.endpoint.fallback(formSubmit(name, "/away", form)));
         expect(redirect).toMatchObject({ type: "redirect", status: 303, location: "/next" });
+    });
+});
+
+describe("testing utilities", () => {
+    it("router.request() dispatches paths without a RequestEvent", async () => {
+        const router = Router()
+            .GET("/users/[id]", ({ params, locals, url }) =>
+                Response.json({ id: params.id, user: (locals as any).user, q: url.searchParams.get("q") })
+            );
+
+        const res = await router.request("/users/42?q=x", { locals: { user: "ada" } as any });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ id: "42", user: "ada", q: "x" });
+    });
+
+    it("router.request() accepts Request inputs with bodies", async () => {
+        const router = Router().POST("/echo", async ({ request }) => new Response(await request.text()));
+
+        const res = await router.request(new Request("http://localhost/echo", { method: "POST", body: "hi" }));
+        expect(await res.text()).toBe("hi");
+
+        const res2 = await router.request("/echo", { method: "POST", body: "there" });
+        expect(await res2.text()).toBe("there");
+    });
+
+    it("router.request() turns error() and redirect() into responses", async () => {
+        const router = Router()
+            .GET("/teapot", () => {
+                throw skError(418, { message: "teapot" });
+            })
+            .GET("/away", () => {
+                throw skRedirect(307, "/next");
+            });
+
+        const missing = await router.request("/missing");
+        expect(missing.status).toBe(404);
+
+        const teapot = await router.request("/teapot");
+        expect(teapot.status).toBe(418);
+        expect(await teapot.json()).toMatchObject({ message: "teapot" });
+
+        const away = await router.request("/away");
+        expect(away.status).toBe(307);
+        expect(away.headers.get("location")).toBe("/next");
+    });
+
+    it("router.request() applies setHeaders and cookies to the response", async () => {
+        const router = Router().GET("/", ({ setHeaders, cookies }) => {
+            setHeaders({ "cache-control": "max-age=60" });
+            cookies.set("session", "abc", { path: "/" });
+            cookies.set("theme", "dark", { path: "/" });
+            return new Response("ok", { headers: { "x-own": "1" } });
+        });
+
+        const res = await router.request("/");
+        expect(res.headers.get("cache-control")).toBe("max-age=60");
+        expect(res.headers.get("x-own")).toBe("1");
+        const cookies = res.headers.getSetCookie();
+        expect(cookies).toHaveLength(2);
+        expect(cookies[0]).toContain("session=abc");
+        expect(cookies[0]).toContain("HttpOnly");
+    });
+
+    it("router.request() reads request cookies and resolves locals factories lazily", async () => {
+        let calls = 0;
+        const router = Router().GET("/", ({ cookies, locals }) => Response.json({ token: cookies.get("token"), who: (locals as any).who }));
+
+        const res = await router.request("/", {
+            headers: { cookie: "token=t1" },
+            locals: () => {
+                calls++;
+                return { who: "factory" } as any;
+            }
+        });
+        expect(await res.json()).toEqual({ token: "t1", who: "factory" });
+        expect(calls).toBe(1);
+    });
+
+    it("createRequestEvent() builds a standalone RequestEvent", () => {
+        const { event, finalize } = createRequestEvent(new Request("https://example.test/a"), { params: { id: "1" } });
+        expect(event.url.pathname).toBe("/a");
+        expect(event.params).toEqual({ id: "1" });
+        event.cookies.set("x", "y", { path: "/" });
+        const res = finalize(new Response("ok"));
+        expect(res.headers.getSetCookie()[0]).toContain("Secure");
+    });
+
+    it("ServiceManager.Reset() unregisters every service and runs cleanup", async () => {
+        const a = uid("reset");
+        const b = uid("reset");
+        let cleaned = 0;
+        await ServiceManager.Load({ name: a, cleanup: () => void cleaned++ });
+        await ServiceManager.Load({ name: b, cleanup: () => void cleaned++ });
+
+        expect(ServiceManager.Registered).toEqual(expect.arrayContaining([a, b]));
+
+        await ServiceManager.Reset();
+
+        expect(ServiceManager.Registered).toEqual([]);
+        expect(cleaned).toBe(2);
     });
 });
 

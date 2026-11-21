@@ -12,55 +12,11 @@ import {
 } from 'https';
 import {TLSSocket} from 'tls';
 import {Readable, Writable} from 'stream';
-import * as cookie from 'cookie';
-import type {Cookies as SVCookie} from '@sveltejs/kit';
-import {isHttpError, isRedirect, type RequestEvent} from '@sveltejs/kit';
+import type {RequestEvent} from '@sveltejs/kit';
 import {ServiceRouter} from '../index.js';
+import {controlFlowToResponse, createRequestEvent} from './event.js';
 
-/**
- * Minimal SvelteKit-compatible cookie implementation for non-SvelteKit servers.
- * Reads cookies from the incoming Request and collects Set-Cookie values for the outgoing response.
- */
-export class Cookies implements SVCookie {
-    private readonly requestCookies: Record<string, string | undefined>;
-    private readonly setCookieHeader: (name: string, value: string, opts: cookie.SerializeOptions) => void;
-
-    constructor(
-        request: Request,
-        setCookieHeader: (name: string, value: string, opts: cookie.SerializeOptions) => void,
-        options?: cookie.ParseOptions
-    ) {
-        const cookieHeader = request.headers.get('cookie') ?? '';
-        this.requestCookies = cookie.parseCookie(cookieHeader, options);
-        this.setCookieHeader = setCookieHeader;
-    }
-
-    get(name: string): string | undefined {
-        return this.requestCookies[name];
-    }
-
-    getAll(): { name: string; value: string }[] {
-        return Object.entries(this.requestCookies)
-            .filter((entry): entry is [string, string] => entry[1] !== undefined)
-            .map(([name, value]) => ({ name, value }));
-    }
-
-    set(name: string, value: string, opts: cookie.SerializeOptions = {}): void {
-        this.setCookieHeader(name, value, opts);
-    }
-
-    delete(name: string, opts: cookie.SerializeOptions = {}): void {
-        this.set(name, '', { ...opts, maxAge: 0 });
-    }
-
-    parse(str: string, options?: cookie.ParseOptions): cookie.SetCookie {
-        return cookie.parseSetCookie(str, options);
-    }
-
-    serialize(name: string, value: string, opts: cookie.SerializeOptions = {}): string {
-        return cookie.stringifySetCookie({ path: '/', ...opts, name, value }, opts);
-    }
-}
+export {Cookies} from './event.js';
 
 /** Configuration for an HTTP server. */
 export type HttpServerConfig = {
@@ -209,20 +165,9 @@ export class WebHTTPServer<TServerConfig extends ServerConfig = HttpServerConfig
                 }
             } catch (err) {
                 // Normalize SvelteKit error shapes into Responses
-                if (isHttpError(err)) {
-                    const body = (err.body ?? { message: 'HttpError' }) as any;
-                    response = new Response(JSON.stringify(body), {
-                        status: err.status,
-                        headers: { 'Content-Type': 'application/json' }
-                    });
-                } else if (isRedirect(err)) {
-                    response = new Response(null, {
-                        status: err.status,
-                        headers: { Location: err.location }
-                    });
-                } else {
-                    throw err;
-                }
+                const controlFlow = controlFlowToResponse(err);
+                if (!controlFlow) throw err;
+                response = controlFlow;
             }
 
             // Apply collected headers (event.setHeaders)
@@ -381,55 +326,12 @@ export class WebHTTPServer<TServerConfig extends ServerConfig = HttpServerConfig
             };
         }
     ): RequestEvent<{}, null> {
-        const requestUrl = new URL(request.url);
-        const cookieSetter = (name: string, value: string, opts: cookie.SerializeOptions) => {
-            const serialized = cookie.stringifySetCookie({
-                path: '/',
-                httpOnly: true,
-                sameSite: 'lax',
-                secure: !['localhost', '127.0.0.1', '::1', '[::1]'].includes(requestUrl.hostname),
-                ...opts,
-                name,
-                value
-            }, opts);
-            utils.pushSetCookie(serialized);
-        };
-
-        const cookies = new Cookies(request, cookieSetter);
-
-        // Memoize locals/platform to avoid repeated factory calls
-        let _locals: any | undefined;
-        let _platform: any | undefined;
-
-        return {
-            isRemoteRequest: false,
-            tracing: {current: undefined, enabled: false, root: undefined},
-            cookies,
-            request,
-            url: requestUrl,
-            fetch: globalThis.fetch,
+        return createRequestEvent(request, {
             getClientAddress: utils.getClientAddress,
-            get locals() {
-                if (_locals !== undefined) return _locals;
-                _locals = utils.handlers?.locals ? utils.handlers.locals(this as any) : ({} as App.Locals);
-                return _locals;
-            },
-            params: {},
-            get platform() {
-                if (_platform !== undefined) return _platform;
-                _platform = utils.handlers?.platform
-                    ? utils.handlers.platform(this as any)
-                    : ({name: 'WebHTTPServer'} as any);
-                return _platform;
-            },
-            route: {id: null},
-            isDataRequest: false,
-            isSubRequest: false,
-            setHeaders: (headers: Record<string, string>) => {
-                for (const [name, value] of Object.entries(headers)) {
-                    utils.setHeader(name, value);
-                }
-            }
-        };
+            locals: utils.handlers?.locals ?? {},
+            platform: utils.handlers?.platform ?? ({name: 'WebHTTPServer'} as any),
+            onSetHeader: utils.setHeader,
+            onSetCookie: utils.pushSetCookie
+        }).event;
     }
 }

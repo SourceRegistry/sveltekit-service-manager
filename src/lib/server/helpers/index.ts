@@ -12,3 +12,6 @@ export { WebProxyServer, WebProxyIncomingMessage, WebProxyServerResponse } from 
 export type * from './WebProxyServer.js';
 
 export * from './utils.js';
+
+export { createRequestEvent, controlFlowToResponse } from './event.js';
+export type * from './event.js';
