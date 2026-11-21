@@ -266,20 +266,46 @@ const api = Router().use('/users/[id]', users);
 
 `/users/42/profile` reaches the nested router with `params.id === '42'`.
 
+### Typed context with `derive`
+
+`derive(fn)` runs before dispatch and merges whatever object it returns into `event.context`. Handlers registered after it see those keys in their types, so no `as any` is needed:
+
+```ts
+const router = Router()
+    .derive(async ({ cookies }) => {
+        const user = await getUser(cookies.get('session'));
+        if (!user) return json({ message: 'Unauthorized' }, { status: 401 }); // short-circuit
+        return { user };
+    })
+    .derive(({ context }) => ({ isAdmin: context.user.role === 'admin' }))
+    .GET('/me', ({ context }) => ({ id: context.user.id, admin: context.isAdmin }));
+```
+
+- Return an object to add it to `context`.
+- Return a `Response`, or throw `error()`/`redirect()`, to stop the request.
+- Return nothing to continue unchanged.
+
+Context flows into nested routers. To type it in a child router, create the child with the context it expects:
+
+```ts
+const admin = Router<{ user: User }>().GET('/stats', ({ context }) => stats(context.user));
+
+const api = Router()
+    .derive(async (event) => ({ user: await requireUser(event) }))
+    .use('/admin', admin);
+```
+
 ### Pre and post hooks
+
+`pre` and `post` are the untyped, lower-level hooks:
 
 ```ts
 const router = Router()
     .pre((event) => {
-        const token = event.cookies.get('token');
-        if (!token) return Action.error(401, { message: 'Unauthorized' } as any);
-
-        return {
-            ...event,
-            locals: { ...event.locals, token },
-        } as any;
+        // return a Response to short-circuit, a new event to replace it, or nothing
+        if (maintenanceMode) return json({ message: 'Maintenance' }, { status: 503 });
     })
-    .GET('/private', ({ locals }) => Action.success(200, { token: (locals as any).token }))
+    .GET('/health', () => ({ ok: true }))
     .post((_event, response) => {
         const headers = new Headers(response.headers);
         headers.set('x-service-router', '1');
@@ -287,7 +313,7 @@ const router = Router()
     });
 ```
 
-Keep hooks small. Use `pre` for auth, tenant, actor, tracing, and maintenance stops. Use `post` for response metadata and shaping.
+Use `derive` for auth, tenant and actor data that handlers read. Use `pre` for maintenance stops and tracing, and `post` for response metadata and shaping.
 
 ### `middleware`
 
@@ -532,7 +558,7 @@ Standalone server hardening:
 ## Production Guidance
 
 - Use explicit gateway allow-lists with stable `accessKey` values.
-- Add auth in router `pre` hooks or `middleware` guards.
+- Add auth with router `derive` (typed context), `pre` hooks or `middleware` guards.
 - Use route methods deliberately and rely on built-in `405` and `Allow` responses.
 - Keep service `load()` side-effect-light and release resources in `cleanup()`.
 - Use `Service()` for internal in-process calls when HTTP is unnecessary.
@@ -557,8 +583,9 @@ GatewayOptions
 ServiceSelectorFn
 
 // Router
-Router()
+Router<Context>()
 ServiceRouter<Routes, Context>
+router.derive(fn)
 router.request(input, init?)
 RouteSchemas
 StandardSchemaV1

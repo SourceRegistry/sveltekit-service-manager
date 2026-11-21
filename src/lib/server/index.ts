@@ -176,6 +176,14 @@ export interface RouteRegistrar<M extends RequestMethods, Routes extends RouteDe
 }
 
 /**
+ * Context keys added by a {@link ServiceRouter.derive} function returning `Result`
+ * (Responses and empty returns add nothing).
+ */
+export type DerivedContext<Result> = [Exclude<Result, Response | void | undefined | null>] extends [never]
+    ? {}
+    : Exclude<Result, Response | void | undefined | null>;
+
+/**
  * Result contract for `ServiceRouter.pre()` handlers.
  *
  * - `void`: continue with current event
@@ -679,6 +687,39 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
     }
 
     /**
+     * Add typed values to `event.context` for every request handled by this router
+     * (and routers nested in it). Runs as a pre-dispatch hook, in registration order.
+     *
+     * - Return an object to merge it into `event.context`.
+     * - Return a `Response` (or throw `error()`/`redirect()`) to short-circuit.
+     * - Return nothing to continue unchanged.
+     *
+     * Handlers registered after `derive()` see the added keys in their `context` type.
+     *
+     * ```ts
+     * Router()
+     *     .derive(async ({ cookies }) => {
+     *         const user = await getUser(cookies.get('session'));
+     *         if (!user) return json({ message: 'Unauthorized' }, { status: 401 });
+     *         return { user };
+     *     })
+     *     .GET('/me', ({ context }) => context.user);
+     * ```
+     */
+    derive<Result>(
+        fn: (event: RouteEvent<string, {}, Ctx>) => MaybePromise<Result>
+    ): ServiceRouter<Routes, Ctx & DerivedContext<Result>> {
+        this.preHandlers.push(async (event) => {
+            const context = (event as any).context ?? {};
+            const result = await fn({...event, context} as any);
+            if (result instanceof Response) return result;
+            if (!result || typeof result !== 'object') return;
+            return {...event, context: {...context, ...result}} as ServiceRequestEvent;
+        });
+        return this as any;
+    }
+
+    /**
      * Register a post-dispatch hook.
      *
      * Hooks run in registration order after a response is produced.
@@ -1154,9 +1195,12 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
 
     /**
      * Convenience constructor for a new router instance.
+     *
+     * Pass `Ctx` to type `event.context` in a child router that is mounted (with `use()`)
+     * under a parent whose `derive()` provides it: `Router<{ user: User }>()`.
      */
-    static New(): ServiceRouter {
-        return new ServiceRouter();
+    static New<Ctx = {}>(): ServiceRouter<{}, Ctx> {
+        return new ServiceRouter<{}, Ctx>();
     }
 
 

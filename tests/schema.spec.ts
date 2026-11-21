@@ -129,3 +129,63 @@ describe("route return values", () => {
         expectTypeOf<Routes["GET /a"]["output"]>().toEqualTypeOf<{ type: "success"; status: number; data: { when: Date } }>();
     });
 });
+
+describe("derive()", () => {
+    type User = { id: string; role: "admin" | "user" };
+
+    it("adds typed values to event.context", async () => {
+        const router = Router()
+            .derive(({ request }) => ({ requestId: request.headers.get("x-request-id") ?? "none" }))
+            .derive(async ({ context, cookies }) => {
+                expectTypeOf(context.requestId).toEqualTypeOf<string>();
+                const session = cookies.get("session");
+                if (!session) return json({ message: "Unauthorized" }, { status: 401 });
+                return { user: { id: session, role: "user" } as User };
+            })
+            .GET("/me", ({ context }) => {
+                expectTypeOf(context).toEqualTypeOf<{ requestId: string } & { user: User }>();
+                return { id: context.user.id, requestId: context.requestId };
+            });
+
+        const ok = await router.request("/me", { headers: { cookie: "session=u1", "x-request-id": "r1" } });
+        expect(await ok.json()).toEqual({ id: "u1", requestId: "r1" });
+
+        const denied = await router.request("/me");
+        expect(denied.status).toBe(401);
+    });
+
+    it("short-circuits on thrown error() and ignores empty returns", async () => {
+        const { error: kitError } = await import("@sveltejs/kit");
+        const router = Router()
+            .derive(() => undefined)
+            .derive(({ url }) => {
+                if (url.searchParams.has("deny")) throw kitError(403, { message: "nope" });
+            })
+            .GET("/", ({ context }) => {
+                expectTypeOf(context).toEqualTypeOf<{}>();
+                return "ok";
+            });
+
+        expect(await (await router.request("/")).json()).toBe("ok");
+        expect((await router.request("/?deny")).status).toBe(403);
+    });
+
+    it("passes context to nested routers typed with Router<Ctx>()", async () => {
+        const admin = Router<{ user: User }>()
+            .GET("/stats", ({ context }) => {
+                expectTypeOf(context.user).toEqualTypeOf<User>();
+                return { by: context.user.id };
+            });
+
+        const router = Router()
+            .derive(() => ({ user: { id: "a1", role: "admin" } as User }))
+            .use("/admin", admin);
+
+        expect(await (await router.request("/admin/stats")).json()).toEqual({ by: "a1" });
+    });
+
+    it("gives handlers an empty context by default", async () => {
+        const router = Router().GET("/", ({ context }) => context);
+        expect(await (await router.request("/")).json()).toEqual({});
+    });
+});
