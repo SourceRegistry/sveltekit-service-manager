@@ -139,7 +139,7 @@ export const serviceManager = (options: ServiceManagerPluginOptions = {}): Plugi
 
         const existing = await readFile(typesFile, 'utf-8').catch(() => undefined);
         lastWritten = content;
-        if (existing === content) return;
+        if (existing?.replace(/\r\n/g, '\n') === content) return; // tolerate CRLF checkouts
 
         await mkdir(dirname(typesFile), {recursive: true});
         await writeFile(typesFile, content);
