@@ -115,7 +115,8 @@
 		]
 	},
 	"dependencies": {
-		"cookie": "2.0.2"
+		"cookie": "2.0.2",
+		"devalue": "^5.9.4"
 	},
 	"overrides": {
 		"cookie": "2.0.2",

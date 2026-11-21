@@ -7,7 +7,7 @@
 [![npm version](https://img.shields.io/npm/v/@sourceregistry/sveltekit-service-manager?style=flat-square&color=f96743)](https://www.npmjs.com/package/@sourceregistry/sveltekit-service-manager)
 [![npm downloads](https://img.shields.io/npm/dm/@sourceregistry/sveltekit-service-manager?style=flat-square)](https://www.npmjs.com/package/@sourceregistry/sveltekit-service-manager)
 [![license](https://img.shields.io/npm/l/@sourceregistry/sveltekit-service-manager?style=flat-square)](./LICENSE)
-[![SvelteKit](https://img.shields.io/badge/SvelteKit-%5E2-FF3E00?style=flat-square&logo=svelte&logoColor=white)](https://kit.svelte.dev)
+[![SvelteKit](https://img.shields.io/badge/SvelteKit-%5E3-FF3E00?style=flat-square&logo=svelte&logoColor=white)](https://kit.svelte.dev)
 [![issues](https://img.shields.io/github/issues/SourceRegistry/sveltekit-service-manager?style=flat-square)](https://github.com/SourceRegistry/sveltekit-service-manager/issues)
 
 Expose modular backend services through versioned SvelteKit gateway routes. Keep service routing, lifecycle, internal calls, browser calls, and optional Node middleware adapters in one small package.
@@ -233,7 +233,21 @@ ping.route('/health', { includeSearchParams: true });
 await ping.call('/echo', { message: 'hello' });
 ```
 
-Passing a body defaults the method to `POST`, JSON-serializes plain objects, and sets `content-type: application/json`.
+Passing a body defaults the method to `POST`. Plain objects and arrays are JSON-serialized with `content-type: application/json` (unless you set a content type yourself). `FormData`, `Blob`, `URLSearchParams`, `ArrayBuffer`, streams and strings are sent untouched:
+
+```ts
+const form = new FormData();
+form.append('file', fileInput.files[0]);
+await uploads.call('/avatar', form);
+```
+
+`call()` reads the response for you:
+
+- JSON responses are parsed. For `Action.*` responses, the devalue-encoded `data` is decoded, so `Date`, `Map`, `Set`, `BigInt` and so on come back intact.
+- Non-JSON responses resolve to text.
+- Empty responses (for example `204`) resolve to `undefined`.
+
+Use `raw()` to get the `Response` itself. It does not throw on non-2xx statuses.
 
 #### Custom entrypoint or fetch
 
@@ -258,7 +272,7 @@ export const variables = defineEnvVars({
 
 ### `ServiceError`
 
-Failed calls throw `ServiceError`.
+Failed calls reject with a `ServiceError` (an `Error` subclass). `data` holds the parsed error body. `ServiceError.Check(res)` resolves with `res` when it is OK and rejects with a `ServiceError` otherwise.
 
 ```ts
 import { ServiceError } from '@sourceregistry/sveltekit-service-manager/client';

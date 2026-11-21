@@ -683,7 +683,7 @@ describe("client Service()", () => {
     it("auto JSON-encodes object body and sets content-type", async () => {
         globalThis.fetch = vi.fn(async (_url: any, init: any) => {
             expect(init.method).toBe("POST");
-            expect(init.headers["content-type"]).toBe("application/json");
+            expect(new Headers(init.headers).get("content-type")).toBe("application/json");
             expect(init.body).toBe(JSON.stringify({ x: 1 }));
             return new Response(JSON.stringify({ ok: true }), {
                 status: 200,
@@ -710,9 +710,10 @@ describe("client Service()", () => {
             await svc.call("/forbidden");
             throw new Error("expected throw");
         } catch (e: any) {
-            // ServiceError.Check throws ServiceError.Create(res) (async), so we might get a Promise in older implementations.
-            const err = e instanceof Promise ? await e : e;
+            expect(e).not.toBeInstanceOf(Promise);
+            const err = e;
             expect(err).toBeInstanceOf(ServiceError);
+            expect(err).toBeInstanceOf(Error);
             expect(err.code).toBe(403);
             expect(err.name).toBe("Forbidden");
             expect(err.data).toEqual({ message: "nope" });
@@ -734,7 +735,7 @@ describe("client Service()", () => {
             await svc.call("/broken");
             throw new Error("expected throw");
         } catch (e: any) {
-            const err = e instanceof Promise ? await e : e;
+            const err = e;
             expect(err).toBeInstanceOf(ServiceError);
             expect(err.code).toBe(500);
             expect(err.name).toBe("Broken");
@@ -752,6 +753,130 @@ describe("client Service()", () => {
 
         const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
         await svc.raw("/raw", { method: "PUT", body: { x: 2 } });
+    });
+
+    it("passes FormData, Blob and URLSearchParams bodies through untouched", async () => {
+        const seen: any[] = [];
+        globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+            seen.push(init);
+            return new Response(null, { status: 204 });
+        }) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        const form = new FormData();
+        form.append("file", new Blob(["hi"]), "a.txt");
+        const blob = new Blob(["bytes"]);
+        const search = new URLSearchParams({ a: "1" });
+
+        await svc.call("/upload", form);
+        await svc.call("/upload", blob);
+        await svc.call("/upload", search);
+
+        expect(seen[0].body).toBe(form);
+        expect(seen[1].body).toBe(blob);
+        expect(seen[2].body).toBe(search);
+        for (const init of seen) {
+            expect(init.method).toBe("POST");
+            expect(new Headers(init.headers).get("content-type")).not.toBe("application/json");
+        }
+    });
+
+    it("JSON-encodes arrays", async () => {
+        globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+            expect(init.body).toBe(JSON.stringify([1, 2]));
+            expect(new Headers(init.headers).get("content-type")).toBe("application/json");
+            return new Response(null, { status: 204 });
+        }) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        await svc.call("/list", [1, 2]);
+    });
+
+    it("does not override a caller-provided content-type", async () => {
+        globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+            expect(new Headers(init.headers).get("content-type")).toBe("application/merge-patch+json");
+            return new Response(null, { status: 204 });
+        }) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        await svc.call("/patch", { x: 1 }, { method: "PATCH", headers: { "content-type": "application/merge-patch+json" } });
+    });
+
+    it("does not mutate the caller's requestInit", async () => {
+        globalThis.fetch = vi.fn(async () => new Response("ok")) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        const init = { body: { x: 1 } };
+        await svc.raw("/raw", init);
+
+        expect(init).toEqual({ body: { x: 1 } });
+    });
+
+    it("resolves undefined for empty responses and text for non-JSON responses", async () => {
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+
+        globalThis.fetch = vi.fn(async () => new Response(null, { status: 204 })) as any;
+        await expect(svc.call("/empty")).resolves.toBeUndefined();
+
+        globalThis.fetch = vi.fn(async () => new Response("pong", { headers: { "content-type": "text/plain" } })) as any;
+        await expect(svc.call("/text")).resolves.toBe("pong");
+    });
+
+    it("parses JSON with a charset parameter", async () => {
+        globalThis.fetch = vi.fn(async () =>
+            new Response(JSON.stringify({ message: "nope" }), {
+                status: 400,
+                headers: { "content-type": "application/json; charset=utf-8" }
+            })
+        ) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        await expect(svc.call("/x")).rejects.toMatchObject({ code: 400, data: { message: "nope" } });
+    });
+
+    it("decodes devalue data in Action.success responses", async () => {
+        const when = new Date("2026-01-01T00:00:00Z");
+        globalThis.fetch = vi.fn(async () => Action.success(200, { when, tags: new Set(["a"]) })) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        const out = await svc.call("/action");
+
+        expect(out.type).toBe("success");
+        expect(out.status).toBe(200);
+        expect(out.data.when).toBeInstanceOf(Date);
+        expect(out.data.when.toISOString()).toBe(when.toISOString());
+        expect(out.data.tags).toEqual(new Set(["a"]));
+    });
+
+    it("decodes devalue data in Action.fail error bodies", async () => {
+        globalThis.fetch = vi.fn(async () => Action.fail(422, { field: "email" })) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        await expect(svc.call("/action")).rejects.toMatchObject({
+            code: 422,
+            data: { type: "failure", status: 422, data: { field: "email" } }
+        });
+    });
+
+    it("leaves JSON bodies that only look like action results alone", async () => {
+        const body = { type: "success", status: 200, data: "not devalue" };
+        globalThis.fetch = vi.fn(async () => Response.json(body)) as any;
+
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        await expect(svc.call("/x")).resolves.toEqual(body);
+    });
+
+    it("ServiceError.Check rejects with a ServiceError, not a Promise", async () => {
+        const res = new Response("bad", { status: 400 });
+        await expect(ServiceError.Check(res)).rejects.toBeInstanceOf(ServiceError);
+        const ok = new Response("ok");
+        await expect(ServiceError.Check(ok)).resolves.toBe(ok);
+    });
+
+    it("throws Error instances (not strings) for config problems", () => {
+        const svc = ClientService("ping" as any, { entryPoint: "/api/v1/services" });
+        expect(() => svc.url("/health")).toThrow(Error);
+        expect(() => ClientService("ping" as any, { entryPoint: "/api/[tenant]/services" })).toThrow(Error);
     });
 });
 
