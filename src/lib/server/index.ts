@@ -1298,16 +1298,16 @@ export class ServiceManager {
      * @param service The service object or module `{ default: service }`
      * @param module Pass `import.meta` from the service file for HMR (dev only)
      */
-    static async Load(
-        service: MaybePromise<Service | { default: Service }>,
+    static async Load<S extends Service<string, any, any> = Service>(
+        service: MaybePromise<S | { default: S }>,
         module?: ViteImportMeta
-    ): Promise<Service> {
+    ): Promise<S> {
         const instance = ServiceManager.instance;
 
         const _service = await (async () => {
             let svc = await service;
             if (svc && typeof svc === 'object' && 'default' in svc) svc = (svc as any).default;
-            return svc as Service;
+            return svc as S;
         })();
 
         // If already registered, just return (important: don't register HMR twice)
@@ -1457,6 +1457,15 @@ export class ServiceManager {
      */
     static get Registered(): string[] {
         return [...ServiceManager.instance.services.keys()];
+    }
+
+    /**
+     * A registered service definition by name, or `undefined`.
+     */
+    static Get<T extends keyof App.Services>(name: T): App.Services[T] | undefined;
+    static Get(name: string): Service | undefined;
+    static Get(name: string): Service | undefined {
+        return ServiceManager.instance.services.get(name);
     }
 
     /**

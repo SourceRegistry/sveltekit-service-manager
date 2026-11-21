@@ -652,6 +652,15 @@ describe("ergonomic API aliases", () => {
         expect((callService as any)(name, 2, 3)).toBe(5);
     });
 
+    it("registerService() resolves to the exact service type and Get() finds it", async () => {
+        const registered = await registerService(defineService({ name: "exact-literal" as const, local: () => 42 }));
+        expectTypeOf(registered.name).toEqualTypeOf<"exact-literal">();
+        loaded.push("exact-literal");
+
+        expect(ServiceManager.Get("exact-literal")).toBe(registered);
+        expect(ServiceManager.Get(uid("missing"))).toBeUndefined();
+    });
+
     it("exports the Node adapters under their real names", () => {
         expect(WebHTTPServer).toBe(Server);
         expect(WebProxyServer).toBe(Proxy);
