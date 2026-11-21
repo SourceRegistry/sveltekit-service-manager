@@ -1,3 +1,27 @@
+# [3.1.0](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.0.0...v3.1.0) (2026-11-21)
+
+
+### Bug Fixes
+
+* **client:** reject with ServiceError, preserve non-JSON bodies, decode action data ([188d87d](https://github.com/SourceRegistry/sveltekit-service-manager/commit/188d87d710f4748728ed3b1d3d9aeca272f55f82))
+* **router:** URI-decode route params like SvelteKit ([0d4348f](https://github.com/SourceRegistry/sveltekit-service-manager/commit/0d4348f88ee8ebd1264769cdac55db5885fbb0a8))
+* service HMR under SvelteKit 3 / Vite 8 ([852d9ee](https://github.com/SourceRegistry/sveltekit-service-manager/commit/852d9eeb8c95ceecb9577f0a872f9d6ec518aaba))
+* **vite:** don't rewrite generated types on CRLF checkouts ([034806d](https://github.com/SourceRegistry/sveltekit-service-manager/commit/034806dea435ce3c79492e3e0aa3e348e79864b5))
+
+
+### Features
+
+* **client:** end-to-end typed service methods ([92722a3](https://github.com/SourceRegistry/sveltekit-service-manager/commit/92722a3ef449b6fdfa2bf5ef0388475dc17b27d9))
+* fallback endpoint handler and use:enhance-compatible actions ([087253e](https://github.com/SourceRegistry/sveltekit-service-manager/commit/087253e883b3546fcfc0c951f904d79059f81b8b))
+* **openapi:** generate OpenAPI 3.1 documents from service routers ([7ae10bf](https://github.com/SourceRegistry/sveltekit-service-manager/commit/7ae10bfb6cac6b491fb20e89ec4c3f8f3a236549))
+* options-object gateway API and ergonomic aliases ([c1f64d8](https://github.com/SourceRegistry/sveltekit-service-manager/commit/c1f64d86e99854ae3848f53a5f225afd86193aac))
+* registerService() resolves to the exact service type, add ServiceManager.Get() ([e43aa9b](https://github.com/SourceRegistry/sveltekit-service-manager/commit/e43aa9b57f421a2ee90c847e34a95e93cc63e828))
+* router.request() test helper and ServiceManager.Reset() ([c88df08](https://github.com/SourceRegistry/sveltekit-service-manager/commit/c88df0816af3fa874d5957e6f9e92a472b4ebaff))
+* **router:** param matchers, SvelteKit optional param semantics, HEAD fallback ([b98c985](https://github.com/SourceRegistry/sveltekit-service-manager/commit/b98c985011880c5e9302c857ab0d4d50bf22aac4))
+* **router:** Standard Schema validation, typed route map, plain return values ([2382562](https://github.com/SourceRegistry/sveltekit-service-manager/commit/2382562ccdce0eec9123501565d7e1ca1e472bb5))
+* **router:** typed context with derive() ([fb38d06](https://github.com/SourceRegistry/sveltekit-service-manager/commit/fb38d06ef5f09d9a5104135484364e6f3a10e2ff))
+* **vite:** service auto-registration and generated App.Services types ([2eedac8](https://github.com/SourceRegistry/sveltekit-service-manager/commit/2eedac87a3167df03cd9572d0d79cc79dd21ceb0))
+
 # [3.0.0](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v2.1.0...v3.0.0) (2026-11-15)
 
 
