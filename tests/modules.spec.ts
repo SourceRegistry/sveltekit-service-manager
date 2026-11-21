@@ -728,6 +728,23 @@ describe("SvelteKit route syntax", () => {
         expect(() => registerParamMatchers({ broken: {} as any })).toThrow(/must be a function/);
     });
 
+    it("URI-decodes params before matchers and handlers see them", async () => {
+        const seen: string[] = [];
+        const router = Router()
+            .GET("/n/[name]", ({ params }) => new Response(params.name))
+            .GET("/r/[...rest]", ({ params }) => new Response(params.rest))
+            .GET("/m/[slug=slug]", ({ params }) => {
+                seen.push(params.slug);
+                return new Response("ok");
+            });
+
+        expect(await (await router.request("/n/hello%20world")).text()).toBe("hello world");
+        expect(await (await router.request("/r/a%20b/c")).text()).toBe("a b/c");
+        expect(await (await router.request("/n/%E0%A4%A")).text()).toBe("%E0%A4%A");
+        expect((await router.request("/m/caf%C3%A9")).status).toBe(404);
+        expect((await router.request("/m/a-b")).status).toBe(200);
+    });
+
     it("answers HEAD with the GET handler and no body", async () => {
         const router = Router().GET("/page", () => new Response("body", { headers: { "x-test": "1" } }));
 

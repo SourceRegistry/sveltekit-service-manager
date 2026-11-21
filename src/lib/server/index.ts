@@ -520,10 +520,20 @@ const compilePattern = (path: string, kind: 'route' | 'prefix'): CompiledPattern
     return compiled;
 };
 
+/** `decodeURIComponent` that leaves malformed sequences as-is. */
+const safeDecode = (value: string | undefined): string | undefined => {
+    if (value === undefined || !value.includes('%')) return value;
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
+};
+
 /**
  * Match a path against a compiled pattern, applying param matchers.
  *
- * Absent optional params are `undefined`, like in SvelteKit.
+ * Param values are URI-decoded and absent optional params are `undefined`, like in SvelteKit.
  */
 const matchPattern = (
     pattern: Pick<CompiledPattern, 'regex' | 'params'>,
@@ -535,7 +545,7 @@ const matchPattern = (
     const params: Record<string, string | undefined> = {};
     for (let i = 0; i < pattern.params.length; i++) {
         const param = pattern.params[i];
-        const value = match[i + 1];
+        const value = safeDecode(match[i + 1]);
 
         if (value === undefined || (param.optional && value === '')) {
             params[param.name] = param.optional ? undefined : '';
