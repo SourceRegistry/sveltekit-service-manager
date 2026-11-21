@@ -31,10 +31,11 @@ type ViteImportMeta = ImportMeta & {
 export type RequestMethods = 'GET' | 'PUT' | 'POST' | 'DELETE' | 'HEAD' | 'PATCH' | 'OPTIONS';
 
 /**
- * Strict path parameter extractor for route strings:
- * - `[param]`     => string
- * - `[...param]`  => string (catch-all returned as a single string; user may split)
- * - `[[param]]`   => treated as string (optional syntax but required for typing)
+ * Strict path parameter extractor for route strings (SvelteKit syntax):
+ * - `[param]`          => `string`
+ * - `[param=matcher]`  => `string` (only matches when the matcher accepts it)
+ * - `[...param]`       => `string` (catch-all returned as a single string; user may split)
+ * - `[[param]]`        => `string | undefined` (optional)
  */
 export type ExtractPathParams<T extends string> = T extends `/${infer Segment}/${infer Rest}`
     ? MergeParams<ExtractSegmentParam<Segment>, ExtractPathParams<`/${Rest}`>>
@@ -42,13 +43,16 @@ export type ExtractPathParams<T extends string> = T extends `/${infer Segment}/$
         ? ExtractSegmentParam<Segment>
         : {};
 
-export type ExtractSegmentParam<S extends string> = S extends `[...${infer Param}]`
-    ? { [K in Param]: string }
-    : S extends `[[${infer Param}]]`
-        ? { [K in Param]: string } // treat optional as required
+export type ExtractSegmentParam<S extends string> = S extends `[[${infer Param}]]`
+    ? { [K in StripParamMatcher<Param>]?: string }
+    : S extends `[...${infer Param}]`
+        ? { [K in StripParamMatcher<Param>]: string }
         : S extends `[${infer Param}]`
-            ? { [K in Param]: string }
+            ? { [K in StripParamMatcher<Param>]: string }
             : {};
+
+/** `id=integer` => `id` */
+export type StripParamMatcher<P extends string> = P extends `${infer Name}=${string}` ? Name : P;
 
 export type MergeParams<A, B> = A & B;
 
@@ -103,6 +107,7 @@ export interface Route<Path extends string> {
     readonly isAction: boolean;
     readonly regex: RegExp;
     readonly paramNames: ReadonlyArray<string>;
+    readonly params: ReadonlyArray<CompiledParam>;
     readonly handler: RouteHandler<Path>;
     readonly method: RequestMethods;
     readonly isCatchAll: boolean;
@@ -118,6 +123,7 @@ interface NestedRouter {
     readonly router: ServiceRouter;
     readonly regex: RegExp;
     readonly paramNames: ReadonlyArray<string>;
+    readonly params: ReadonlyArray<CompiledParam>;
     readonly isCatchAll: boolean;
     readonly isOptional: boolean;
     readonly priority: number;
@@ -280,73 +286,162 @@ const createEndpointHandlers = (handle: RequestHandler): ServiceEndpointHandlers
 });
 
 /**
- * Cache for compiled path regexes to avoid repeated parsing.
+ * A param matcher, as in SvelteKit's `src/params/*.ts` (`export const match = ...`).
  */
-const pathRegexCache = new Map<
-    string,
-    {
-        regex: RegExp;
-        paramNames: string[];
-        isCatchAll: boolean;
-        isOptional: boolean;
-        priority: number;
-    }
->();
+export type ParamMatcher = (param: string) => boolean;
 
 /**
- * Compile a path string (e.g. `/users/[id]`) into a regex + param metadata.
- *
- * Catch-all segments return a single captured string (user can split if desired).
+ * Matchers registered through {@link registerParamMatchers}. Process-wide, like SvelteKit's `src/params`.
  */
-const createPathRegex = <Path extends string>(path: Path) => {
-    const cached = pathRegexCache.get(path);
+const paramMatchers = new Map<string, ParamMatcher>();
+
+/**
+ * Register param matchers for `[param=matcher]` route segments.
+ *
+ * Accepts a plain map, or the result of an eager `import.meta.glob` over SvelteKit's params directory,
+ * so service routes can share the app's matchers:
+ *
+ * ```ts
+ * registerParamMatchers({ integer: (param) => /^\d+$/.test(param) });
+ * registerParamMatchers(import.meta.glob('/src/params/*.{ts,js}', { eager: true }));
+ * ```
+ *
+ * For glob results, the matcher name is the file name without extension.
+ */
+export const registerParamMatchers = (
+    matchers: Record<string, ParamMatcher | { match: ParamMatcher }>
+): void => {
+    for (const [key, value] of Object.entries(matchers)) {
+        const name = key.split('/').pop()!.replace(/\.[^.]+$/, '');
+        const fn = typeof value === 'function' ? value : value?.match;
+        if (typeof fn !== 'function') throw new Error(`Param matcher "${name}" must be a function or export \`match\``);
+        paramMatchers.set(name, fn);
+    }
+};
+
+/**
+ * One dynamic segment of a compiled route pattern.
+ */
+export interface CompiledParam {
+    readonly name: string;
+    readonly matcher?: string;
+    readonly optional: boolean;
+    readonly rest: boolean;
+}
+
+interface CompiledPattern {
+    readonly regex: RegExp;
+    readonly params: ReadonlyArray<CompiledParam>;
+    readonly paramNames: ReadonlyArray<string>;
+    readonly isCatchAll: boolean;
+    readonly isOptional: boolean;
+    readonly priority: number;
+}
+
+/**
+ * Cache for compiled patterns to avoid repeated parsing.
+ */
+const patternCache = new Map<string, CompiledPattern>();
+
+const escapeRegex = (value: string) => value.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+
+/**
+ * Compile a SvelteKit-style path (e.g. `/users/[id=integer]/[[tab]]`) into a regex + param metadata.
+ *
+ * - `route` patterns are end-anchored; catch-alls span multiple segments.
+ * - `prefix` patterns (nested routers) match the start of a path; catch-alls match one segment.
+ */
+const compilePattern = (path: string, kind: 'route' | 'prefix'): CompiledPattern => {
+    const cacheKey = `${kind}:${path}`;
+    const cached = patternCache.get(cacheKey);
     if (cached) return cached;
 
-    const paramNames: string[] = [];
-    let isCatchAll = false;
-    let isOptional = false;
-
-    const segments = path.split('/').filter(Boolean);
-    const priority = segments.reduce((acc, segment) => {
-        if (segment.startsWith('[...')) return acc - 10;
-        if (segment.startsWith('[[') && segment.endsWith(']]')) return acc - 5;
-        if (segment.startsWith('[')) return acc - 1;
-        return acc + 1;
-    }, 0);
-
+    const params: CompiledParam[] = [];
     let regexString = '';
-    const parts = path.split('/').filter(Boolean);
+    let priority = 0;
 
-    for (const part of parts) {
-        if (part.startsWith('[...') && part.endsWith(']')) {
-            isCatchAll = true;
-            const paramName = part.slice(4, -1);
-            paramNames.push(paramName);
-            regexString += '/(.+)';
-        } else if (part.startsWith('[[') && part.endsWith(']]')) {
-            isOptional = true;
-            const paramName = part.slice(2, -2);
-            paramNames.push(paramName);
-            regexString += '(?:/([^/]*))?';
+    for (const part of path.split('/').filter(Boolean)) {
+        let inner: string;
+        let optional = false;
+        let rest = false;
+
+        if (part.startsWith('[[') && part.endsWith(']]')) {
+            inner = part.slice(2, -2);
+            optional = true;
+        } else if (part.startsWith('[...') && part.endsWith(']')) {
+            inner = part.slice(4, -1);
+            rest = true;
         } else if (part.startsWith('[') && part.endsWith(']')) {
-            const paramName = part.slice(1, -1);
-            paramNames.push(paramName);
-            regexString += '/([^/]+)';
+            inner = part.slice(1, -1);
         } else {
-            regexString += '/' + part.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+            regexString += '/' + escapeRegex(part);
+            priority += 1;
+            continue;
+        }
+
+        const [name, matcher] = inner.split('=');
+        params.push({name, matcher: matcher || undefined, optional, rest});
+
+        if (optional) {
+            regexString += '(?:/([^/]*))?';
+            priority -= 5;
+        } else if (rest) {
+            regexString += kind === 'route' ? '/(.+)' : '/([^/]+)';
+            priority -= 10;
+        } else {
+            regexString += '/([^/]+)';
+            // A matcher makes a dynamic segment more specific than a plain one.
+            priority -= matcher ? 0.5 : 1;
         }
     }
 
-    const result = {
-        regex: new RegExp(`^${regexString}/?$`),
-        paramNames,
-        isCatchAll,
-        isOptional,
+    const compiled: CompiledPattern = {
+        regex: new RegExp(kind === 'route' ? `^${regexString}/?$` : `^${regexString}(?=/|$)`),
+        params,
+        paramNames: params.map((p) => p.name),
+        isCatchAll: params.some((p) => p.rest),
+        isOptional: params.some((p) => p.optional),
         priority
     };
 
-    pathRegexCache.set(path, result);
-    return result;
+    patternCache.set(cacheKey, compiled);
+    return compiled;
+};
+
+/**
+ * Match a path against a compiled pattern, applying param matchers.
+ *
+ * Absent optional params are `undefined`, like in SvelteKit.
+ */
+const matchPattern = (
+    pattern: Pick<CompiledPattern, 'regex' | 'params'>,
+    path: string
+): { params: Record<string, string | undefined>; matched: string } | null => {
+    const match = path.match(pattern.regex);
+    if (!match) return null;
+
+    const params: Record<string, string | undefined> = {};
+    for (let i = 0; i < pattern.params.length; i++) {
+        const param = pattern.params[i];
+        const value = match[i + 1];
+
+        if (value === undefined || (param.optional && value === '')) {
+            params[param.name] = param.optional ? undefined : '';
+            continue;
+        }
+
+        if (param.matcher) {
+            const matcher = paramMatchers.get(param.matcher);
+            if (!matcher) {
+                throw new Error(`Unknown param matcher "${param.matcher}". Register it with registerParamMatchers().`);
+            }
+            if (!matcher(value)) return null;
+        }
+
+        params[param.name] = value;
+    }
+
+    return {params, matched: match[0]};
 };
 
 /**
@@ -485,13 +580,14 @@ export class ServiceRouter {
      */
     use<Prefix extends string>(prefix: Prefix, router: ServiceRouter): this {
         const normalizedPrefix = this.normalizePrefix(prefix);
-        const prefixRegex = this.createPrefixRegex(normalizedPrefix);
+        const prefixRegex = compilePattern(normalizedPrefix, 'prefix');
 
         this._nestedRouters.push({
             prefix: normalizedPrefix,
             router,
             regex: prefixRegex.regex,
             paramNames: prefixRegex.paramNames,
+            params: prefixRegex.params,
             isCatchAll: prefixRegex.isCatchAll,
             isOptional: prefixRegex.isOptional,
             priority: prefixRegex.priority
@@ -513,20 +609,8 @@ export class ServiceRouter {
             path,
             async (event) => {
                 try {
-                    // Extract params for the declared action route
-                    const {regex, paramNames, isCatchAll} = createPathRegex(path);
-                    const match = event.url.pathname.match(regex);
-                    const params = match
-                        ? this.extractParamsFromMatchMeta({paramNames, isCatchAll}, match)
-                        : {};
-
-                    const enhancedEvent = {
-                        ...event,
-                        params: {...event.params, ...params},
-                        route: {...event.route, id: path}
-                    } as ServiceRequestEvent<any, Path>;
-
-                    const result = await handler(enhancedEvent as any);
+                    // Params and route id were already resolved by local route dispatch.
+                    const result = await handler(event as any);
                     return this.formatActionResult(result);
                 } catch (err) {
                     return this.handleActionError(err);
@@ -675,12 +759,13 @@ export class ServiceRouter {
         handler: RouteHandler<Path>,
         isAction: boolean = false
     ): this {
-        const {regex, paramNames, isCatchAll, isOptional, priority} = createPathRegex(path);
+        const {regex, params, paramNames, isCatchAll, isOptional, priority} = compilePattern(path, 'route');
 
         const route: Route<Path> = {
             method,
             path,
             regex,
+            params,
             paramNames,
             handler,
             isAction,
@@ -732,57 +817,6 @@ export class ServiceRouter {
     }
 
     /**
-     * Compile a prefix regex used for nested router dispatch.
-     *
-     * Unlike route regexes, prefix regexes are not end-anchored: they match paths that START with the prefix.
-     */
-    private createPrefixRegex(prefix: string) {
-        const paramNames: string[] = [];
-        let isCatchAll = false;
-        let isOptional = false;
-
-        const segments = prefix.split('/').filter(Boolean);
-        const priority = segments.reduce((acc, segment) => {
-            if (segment.startsWith('[...')) return acc - 10;
-            if (segment.startsWith('[[') && segment.endsWith(']]')) return acc - 5;
-            if (segment.startsWith('[')) return acc - 1;
-            return acc + 1;
-        }, 0);
-
-        let regexString = '';
-        const parts = prefix.split('/').filter(Boolean);
-
-        for (const part of parts) {
-            if (part.startsWith('[...') && part.endsWith(']')) {
-                isCatchAll = true;
-                const paramName = part.slice(4, -1);
-                paramNames.push(paramName);
-                // Match at least one segment for catch-all in prefix
-                regexString += '/([^/]+)';
-            } else if (part.startsWith('[[') && part.endsWith(']]')) {
-                isOptional = true;
-                const paramName = part.slice(2, -2);
-                paramNames.push(paramName);
-                regexString += '(?:/([^/]*))?';
-            } else if (part.startsWith('[') && part.endsWith(']')) {
-                const paramName = part.slice(1, -1);
-                paramNames.push(paramName);
-                regexString += '/([^/]+)';
-            } else {
-                regexString += '/' + part.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
-            }
-        }
-
-        return {
-            regex: new RegExp(`^${regexString}(?=/|$)`),
-            paramNames,
-            isCatchAll,
-            isOptional,
-            priority
-        };
-    }
-
-    /**
      * Normalize prefix input to a stable internal form.
      */
     private normalizePrefix(prefix: string): string {
@@ -798,48 +832,18 @@ export class ServiceRouter {
     }
 
     /**
-     * Extract params from a match using route metadata (no extra regex compile).
-     */
-    private extractParamsFromMatch(route: Route<any>, match: RegExpMatchArray): Record<string, string> {
-        return this.extractParamsFromMatchMeta(
-            {paramNames: route.paramNames, isCatchAll: route.isCatchAll},
-            match
-        );
-    }
-
-    /**
-     * Extract params from a match using metadata-only (used by actions).
-     */
-    private extractParamsFromMatchMeta(
-        meta: { paramNames: ReadonlyArray<string>; isCatchAll: boolean },
-        match: RegExpMatchArray
-    ): Record<string, string> {
-        const params: Record<string, string> = {};
-
-        if (meta.isCatchAll && meta.paramNames.length === 1) {
-            params[meta.paramNames[0]] = match[1] || '';
-            return params;
-        }
-
-        meta.paramNames.forEach((name, index) => {
-            params[name] = match[index + 1] || '';
-        });
-
-        return params;
-    }
-
-    /**
      * Attempt to dispatch the request to a nested router.
      */
     private handleNestedRouters(event: ServiceRequestEvent, path: string): MaybePromise<Response> | null {
         if (!this.nestedSorted) this.sortNested();
 
         for (const nestedRouter of this._nestedRouters) {
-            const prefixMatch = this.matchesPrefix(path, nestedRouter);
+            const prefixMatch = matchPattern(nestedRouter, path);
             if (!prefixMatch) continue;
 
-            const prefixParams = this.extractPrefixParams(nestedRouter, prefixMatch.matchedPath);
-            const remainingPath = prefixMatch.remainingPath;
+            const prefixParams = prefixMatch.params;
+            const rest = path.slice(prefixMatch.matched.length);
+            const remainingPath = rest ? (rest.startsWith('/') ? rest : `/${rest}`) : '/';
 
             const newUrl = new URL(event.url);
             newUrl.pathname = remainingPath;
@@ -847,7 +851,7 @@ export class ServiceRouter {
             const nestedEvent: ServiceRequestEvent = {
                 ...event,
                 url: newUrl,
-                params: {...event.params, ...prefixParams},
+                params: {...event.params, ...prefixParams} as Record<string, string>,
                 route: {
                     ...event.route,
                     base: `${event.route.base}${nestedRouter.prefix}`,
@@ -862,49 +866,6 @@ export class ServiceRouter {
     }
 
     /**
-     * Check whether a path starts with a nested router's prefix regex.
-     */
-    private matchesPrefix(
-        path: string,
-        nestedRouter: NestedRouter
-    ): { matchedPath: string; remainingPath: string } | null {
-        const match = path.match(nestedRouter.regex);
-        if (!match || match.index !== 0) return null;
-
-        const matchedPath = match[0];
-        const remainingPath = path.slice(matchedPath.length);
-
-        const normalizedRemainingPath = remainingPath
-            ? remainingPath.startsWith('/')
-                ? remainingPath
-                : `/${remainingPath}`
-            : '/';
-
-        return {matchedPath, remainingPath: normalizedRemainingPath};
-    }
-
-    /**
-     * Extract prefix parameters from a nested router match.
-     */
-    private extractPrefixParams(nestedRouter: NestedRouter, matchedPath: string): Record<string, string> {
-        const match = matchedPath.match(nestedRouter.regex);
-        if (!match) return {};
-
-        const params: Record<string, string> = {};
-
-        if (nestedRouter.isCatchAll && nestedRouter.paramNames.length === 1) {
-            params[nestedRouter.paramNames[0]] = match[1] || '';
-            return params;
-        }
-
-        nestedRouter.paramNames.forEach((name, index) => {
-            params[name] = match[index + 1] || '';
-        });
-
-        return params;
-    }
-
-    /**
      * Match and handle a local route for a given method.
      *
      * Routes are pre-indexed by method to avoid scanning irrelevant routes.
@@ -914,20 +875,35 @@ export class ServiceRouter {
         method: RequestMethods,
         path: string
     ): MaybePromise<Response> {
-        const list = this.routesByMethod[method];
+        const dispatch = (list: Route<any>[]): MaybePromise<Response> | null => {
+            for (const route of list) {
+                const match = matchPattern(route, path);
+                if (!match) continue;
 
-        for (const route of list) {
-            const match = path.match(route.regex);
-            if (!match) continue;
+                const enhancedEvent = {
+                    ...event,
+                    params: {...event.params, ...match.params},
+                    route: {...event.route, id: route.path}
+                } as ServiceRequestEvent;
 
-            const params = this.extractParamsFromMatch(route, match);
-            const enhancedEvent = {
-                ...event,
-                params: {...event.params, ...params},
-                route: {...event.route, id: route.path}
-            } as ServiceRequestEvent;
+                return route.handler(enhancedEvent as any);
+            }
+            return null;
+        };
 
-            return route.handler(enhancedEvent as any);
+        const response = dispatch(this.routesByMethod[method]);
+        if (response) return response;
+
+        // Like SvelteKit: answer HEAD with the GET handler, without a body.
+        if (method === 'HEAD') {
+            const getResponse = dispatch(this.routesByMethod.GET);
+            if (getResponse) {
+                return Promise.resolve(getResponse).then((res) => new Response(null, {
+                    status: res.status,
+                    statusText: res.statusText,
+                    headers: res.headers
+                }));
+            }
         }
 
         const allowedMethods = this.getAllowedMethodsForPath(path);
@@ -971,7 +947,7 @@ export class ServiceRouter {
         const allowed = new Set<RequestMethods>();
 
         for (const route of this._routes) {
-            if (path.match(route.regex)) {
+            if (matchPattern(route, path)) {
                 allowed.add(route.method);
             }
         }

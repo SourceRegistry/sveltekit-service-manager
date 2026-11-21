@@ -141,7 +141,15 @@ During HMR, `cleanup()` runs, router routes are reset, the old service is unregi
 
 ### `Router`
 
-Creates a service-relative router. Routes use SvelteKit-style segments: static paths, `[param]`, and `[...catchAll]`.
+Creates a service-relative router. Routes use SvelteKit's segment syntax, and `params` is typed from the path:
+
+| Segment | Example | `params` type |
+| --- | --- | --- |
+| static | `/health` | none |
+| `[param]` | `/users/[id]` | `id: string` |
+| `[[param]]` | `/docs/[[lang]]` | `lang?: string` (`undefined` when absent) |
+| `[...rest]` | `/files/[...path]` | `path: string` (unsplit, e.g. `a/b/c`) |
+| `[param=matcher]` | `/items/[id=integer]` | `id: string` (only matches if the matcher accepts it) |
 
 ```ts
 import { Action, Router } from '@sourceregistry/sveltekit-service-manager';
@@ -152,7 +160,25 @@ export const router = Router()
     .GET('/files/[...path]', ({ params }) => Action.success(200, { path: params.path }));
 ```
 
-Supported methods: `GET`, `PUT`, `POST`, `DELETE`, `HEAD`, `PATCH`, `OPTIONS`. `USE(path, handler, methods?)` registers one handler for multiple methods.
+More specific routes win, regardless of registration order: static segments beat matcher params, which beat plain params, which beat optional and rest params.
+
+Supported methods: `GET`, `PUT`, `POST`, `DELETE`, `HEAD`, `PATCH`, `OPTIONS`. `USE(path, handler, methods?)` registers one handler for multiple methods. Like SvelteKit, a `HEAD` request with no `HEAD` route is answered by the matching `GET` route, without a body. A path that exists under other methods gets `405` with an `Allow` header, and `OPTIONS` gets `204` with `Allow`.
+
+### Param matchers
+
+Register matchers once, for example in `hooks.server.ts`. You can reuse SvelteKit's `src/params` directory:
+
+```ts
+import { registerParamMatchers } from '@sourceregistry/sveltekit-service-manager';
+
+// reuse the app's src/params/*.ts matchers (file name = matcher name)
+registerParamMatchers(import.meta.glob('/src/params/*.{ts,js}', { eager: true }));
+
+// or define them inline
+registerParamMatchers({ integer: (param) => /^\d+$/.test(param) });
+```
+
+Matchers also work in nested router prefixes, e.g. `.use('/users/[id=integer]', users)`. A route that uses an unregistered matcher throws when it is matched.
 
 ### Form actions and `use:enhance`
 
@@ -451,6 +477,8 @@ ServiceSelectorFn
 Router()
 ServiceRouter
 router.request(input, init?)
+registerParamMatchers(matchers)
+ParamMatcher
 RouteHandler<Path>
 PreRouteHandler
 PostRouteHandler

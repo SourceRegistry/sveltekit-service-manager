@@ -26,7 +26,8 @@ import {
     registerService,
     callService,
     WebHTTPServer,
-    WebProxyServer
+    WebProxyServer,
+    registerParamMatchers
 } from "../src/lib/server/index.js";
 
 import { Service as ClientService, ServiceError } from "../src/lib/client/index.js";
@@ -654,6 +655,86 @@ describe("ergonomic API aliases", () => {
     it("exports the Node adapters under their real names", () => {
         expect(WebHTTPServer).toBe(Server);
         expect(WebProxyServer).toBe(Proxy);
+    });
+});
+
+describe("SvelteKit route syntax", () => {
+    registerParamMatchers({ integer: (p) => /^\d+$/.test(p) });
+    registerParamMatchers({ "/src/params/slug.ts": { match: (p: string) => /^[a-z-]+$/.test(p) } });
+
+    it("gives undefined for absent optional params (typed string | undefined)", async () => {
+        const seen: unknown[] = [];
+        const router = Router().GET("/docs/[[lang]]", ({ params }) => {
+            expectTypeOf(params.lang).toEqualTypeOf<string | undefined>();
+            seen.push(params.lang);
+            return new Response("ok");
+        });
+
+        await router.request("/docs");
+        await router.request("/docs/");
+        await router.request("/docs/en");
+        expect(seen).toEqual([undefined, undefined, "en"]);
+    });
+
+    it("applies param matchers and strips them from param names", async () => {
+        const router = Router()
+            .GET("/items/[id=integer]", ({ params }) => {
+                expectTypeOf(params.id).toEqualTypeOf<string>();
+                return new Response(`int:${params.id}`);
+            })
+            .GET("/items/[name]", ({ params }) => new Response(`name:${params.name}`));
+
+        expect(await (await router.request("/items/42")).text()).toBe("int:42");
+        expect(await (await router.request("/items/abc")).text()).toBe("name:abc");
+    });
+
+    it("prefers a matcher route over a plain param regardless of registration order", async () => {
+        const router = Router()
+            .GET("/x/[name]", () => new Response("plain"))
+            .GET("/x/[id=integer]", () => new Response("matcher"));
+
+        expect(await (await router.request("/x/7")).text()).toBe("matcher");
+        expect(await (await router.request("/x/seven")).text()).toBe("plain");
+    });
+
+    it("accepts import.meta.glob-shaped matcher modules", async () => {
+        const router = Router().GET("/posts/[post=slug]", ({ params }) => new Response(params.post));
+
+        expect(await (await router.request("/posts/hello-world")).text()).toBe("hello-world");
+        expect((await router.request("/posts/Hello_World")).status).toBe(404);
+    });
+
+    it("returns 404 (not 405) when only a matcher rejects the path", async () => {
+        const router = Router().POST("/only/[id=integer]", () => new Response("ok"));
+
+        expect((await router.request("/only/abc")).status).toBe(404);
+        expect((await router.request("/only/1")).status).toBe(405);
+    });
+
+    it("applies matchers to nested router prefixes", async () => {
+        const child = Router().GET("/", ({ params }) => new Response(`user:${(params as any).id}`));
+        const router = Router().use("/users/[id=integer]", child);
+
+        expect(await (await router.request("/users/5")).text()).toBe("user:5");
+        expect((await router.request("/users/me")).status).toBe(404);
+    });
+
+    it("throws a helpful error for unknown matchers", async () => {
+        const router = Router().GET("/z/[id=nope]", () => new Response("never"));
+        await expect(router.request("/z/1")).rejects.toThrow(/Unknown param matcher "nope"/);
+    });
+
+    it("rejects invalid matcher definitions", () => {
+        expect(() => registerParamMatchers({ broken: {} as any })).toThrow(/must be a function/);
+    });
+
+    it("answers HEAD with the GET handler and no body", async () => {
+        const router = Router().GET("/page", () => new Response("body", { headers: { "x-test": "1" } }));
+
+        const res = await router.request("/page", { method: "HEAD" });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("x-test")).toBe("1");
+        expect(await res.text()).toBe("");
     });
 });
 
