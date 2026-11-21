@@ -56,7 +56,7 @@ export type HandlerConfig = {
     router?: never;
 }
     | {
-    router: ServiceRouter;
+    router: ServiceRouter<any, any>;
     request?: never;
 }
     );

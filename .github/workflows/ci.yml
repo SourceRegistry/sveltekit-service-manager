@@ -29,6 +29,8 @@ jobs:
         run: npm install
       - name: Run tests
         run: npm test
+      - name: Type check (includes type-level tests)
+        run: npm run check
       - name: Build the package
         run: npm run build
 

@@ -180,6 +180,50 @@ registerParamMatchers({ integer: (param) => /^\d+$/.test(param) });
 
 Matchers also work in nested router prefixes, e.g. `.use('/users/[id=integer]', users)`. A route that uses an unregistered matcher throws when it is matched.
 
+### Return values
+
+A handler can return:
+
+- a `Response`;
+- plain data, which is sent as JSON;
+- nothing, which sends `204 No Content`.
+
+```ts
+const router = Router()
+    .GET('/me', ({ locals }) => ({ id: locals.user.id }))   // JSON
+    .DELETE('/me/session', ({ cookies }) => { cookies.delete('session', { path: '/' }); }) // 204
+    .GET('/report', () => file(csv, { mode: 'attachment', filename: 'report.csv' }));
+```
+
+`json()`, `text()`, `html()` and `Action.success()` return a `TypedResponse<T>`, a normal `Response` that also carries its body type for the [typed client](#typed-client). Error helpers (`fail()`, `error()`, `Action.fail()`) return `TypedResponse<never>`, so they don't widen a route's output type.
+
+### Validation
+
+Pass schemas as the second argument to validate `params`, `query` and `body` before the handler runs. Any [Standard Schema](https://standardschema.dev) library works, such as Zod, Valibot or ArkType. The handler gets the typed, transformed values:
+
+```ts
+import * as v from 'valibot';
+
+const router = Router().POST(
+    '/users/[id]',
+    {
+        params: v.object({ id: v.pipe(v.string(), v.transform(Number)) }),
+        query: v.object({ notify: v.optional(v.picklist(['yes', 'no'])) }),
+        body: v.object({ name: v.string(), email: v.pipe(v.string(), v.email()) }),
+    },
+    ({ params, query, body }) => {
+        // params.id: number, query.notify: 'yes' | 'no' | undefined, body: { name, email }
+        return json({ updated: params.id });
+    },
+);
+```
+
+- `query` is validated as an object; repeated keys become arrays.
+- `body` is read according to its content type. JSON is parsed. Form data (urlencoded or multipart) becomes an object where repeated keys are arrays and files stay `File`s. Anything else is read as text.
+- A request that fails validation gets a `400` JSON response without calling the handler: `{ message, part: 'params' | 'query' | 'body', issues: [{ message, path }] }`.
+
+Reading the body consumes `request`. Use `event.body` in validated handlers.
+
 ### Form actions and `use:enhance`
 
 `router.action(path, handler)` registers a POST handler that works like a SvelteKit form action. `Action.*` responses use SvelteKit's `ActionResult` wire format, so a service route can be the target of a form with `use:enhance`:
@@ -475,8 +519,12 @@ ServiceSelectorFn
 
 // Router
 Router()
-ServiceRouter
+ServiceRouter<Routes, Context>
 router.request(input, init?)
+RouteSchemas
+StandardSchemaV1
+TypedResponse<T>
+RouteOutput<Out>
 registerParamMatchers(matchers)
 ParamMatcher
 RouteHandler<Path>

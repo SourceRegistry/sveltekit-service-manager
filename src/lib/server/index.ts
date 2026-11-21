@@ -13,6 +13,16 @@ import {WebHTTPServer} from './helpers/WebHTTPServer.js';
 import {WebProxyServer} from './helpers/WebProxyServer.js';
 import {middleware as mWare} from './helpers/middleware.js';
 import {controlFlowToResponse, createRequestEvent, type CreateRequestEventOptions} from './helpers/event.js';
+import {
+    readRequestBody,
+    SchemaValidationError,
+    searchParamsToObject,
+    validateSchema,
+    type RouteSchemas,
+    type SchemaInput,
+    type StandardSchemaV1
+} from './helpers/schema.js';
+import {json, type TypedResponse} from './helpers/utils.js';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -56,12 +66,114 @@ export type StripParamMatcher<P extends string> = P extends `${infer Name}=${str
 
 export type MergeParams<A, B> = A & B;
 
+/** `S[K]` when present, `undefined` otherwise. */
+type SchemaOf<S, K extends keyof RouteSchemas> = S extends { readonly [P in K]: infer V } ? V : undefined;
+
 /**
- * A route handler receives an enhanced request event and returns a Response.
+ * Event passed to route handlers.
+ *
+ * - `params` are typed from the path (or from the `params` schema output)
+ * - `query`/`body` exist when a schema validated them
+ * - `context` holds values added by {@link ServiceRouter.derive}
  */
-export type RouteHandler<Path extends string> = (
-    event: ServiceRequestEvent<RequestEvent['params'] & ExtractPathParams<Path>, Path>
-) => MaybePromise<Response>;
+export type RouteEvent<
+    Path extends string,
+    S extends RouteSchemas = {},
+    Ctx = {}
+> = ServiceRequestEvent<
+    SchemaOf<S, 'params'> extends StandardSchemaV1
+        ? StandardSchemaV1.InferOutput<SchemaOf<S, 'params'>> & Record<string, string>
+        : RequestEvent['params'] & ExtractPathParams<Path>,
+    Path
+> & {
+    readonly context: Ctx;
+} & (SchemaOf<S, 'query'> extends StandardSchemaV1
+    ? { readonly query: StandardSchemaV1.InferOutput<SchemaOf<S, 'query'>> }
+    : {}) & (SchemaOf<S, 'body'> extends StandardSchemaV1
+    ? { readonly body: StandardSchemaV1.InferOutput<SchemaOf<S, 'body'>> }
+    : {});
+
+/**
+ * A route handler receives an enhanced request event.
+ *
+ * It may return a `Response`, plain data (sent as JSON), or nothing (`204 No Content`).
+ */
+export type RouteHandler<
+    Path extends string,
+    S extends RouteSchemas = {},
+    Out = Response,
+    Ctx = {}
+> = (event: RouteEvent<Path, S, Ctx>) => MaybePromise<Out>;
+
+/**
+ * What a route returns on success, as seen by the typed client:
+ * `TypedResponse<T>` gives `T`, plain data is itself, a bare `Response` is `unknown`.
+ */
+export type RouteOutput<Out> = Out extends Response
+    ? Out extends TypedResponse<infer T> ? T : unknown
+    : Out extends undefined | void ? undefined : Out;
+
+/**
+ * Type information recorded per route, consumed by the typed client.
+ */
+export interface RouteInfo {
+    readonly params: unknown;
+    readonly query: unknown;
+    readonly body: unknown;
+    readonly output: unknown;
+}
+
+/**
+ * Route map of a router, keyed by `"<METHOD> <path>"`.
+ */
+export type RouteDefs = { [route: string]: RouteInfo };
+
+/** Route map entry for one registration (distributes over method unions). */
+export type RouteEntry<M extends string, Path extends string, S, Out> = {
+    [K in `${M} ${Path}`]: {
+        readonly params: SchemaOf<S, 'params'> extends StandardSchemaV1
+            ? StandardSchemaV1.InferInput<SchemaOf<S, 'params'>>
+            : ExtractPathParams<Path>;
+        readonly query: SchemaInput<SchemaOf<S, 'query'>>;
+        readonly body: SchemaInput<SchemaOf<S, 'body'>>;
+        readonly output: RouteOutput<Out>;
+    }
+};
+
+type NormalizePrefix<P extends string> = P extends `/${string}`
+    ? (P extends `${infer Head}/` ? (Head extends '' ? '' : Head) : P)
+    : NormalizePrefix<`/${P}`>;
+
+type JoinPath<Prefix extends string, P extends string> = P extends '/'
+    ? (NormalizePrefix<Prefix> extends '' ? '/' : NormalizePrefix<Prefix>)
+    : `${NormalizePrefix<Prefix>}${P}`;
+
+/** Re-key a child router's routes under a mount prefix (see {@link ServiceRouter.use}). */
+export type PrefixRoutes<Prefix extends string, R> = {
+    [K in keyof R as K extends `${infer M} ${infer P}` ? `${M} ${JoinPath<Prefix, P>}` : never]:
+    R[K] extends RouteInfo
+        ? Omit<R[K], 'params'> & { readonly params: R[K]['params'] & ExtractPathParams<NormalizePrefix<Prefix>> }
+        : never
+};
+
+/**
+ * Overloaded route registration for one HTTP method:
+ * - `(path, handler)`
+ * - `(path, schemas, handler)`, validating `params`/`query`/`body` with Standard Schemas first
+ *   (invalid requests get a `400` JSON response with the issues)
+ */
+export interface RouteRegistrar<M extends RequestMethods, Routes extends RouteDefs, Ctx> {
+    <Path extends string, Out = Response>(
+        path: Path,
+        handler: RouteHandler<Path, {}, Out, Ctx>
+    ): ServiceRouter<Routes & RouteEntry<M, Path, {}, Out>, Ctx>;
+
+    <Path extends string, const S extends RouteSchemas, Out = Response>(
+        path: Path,
+        schemas: S,
+        handler: RouteHandler<Path, S, Out, Ctx>
+    ): ServiceRouter<Routes & RouteEntry<M, Path, S, Out>, Ctx>;
+}
 
 /**
  * Result contract for `ServiceRouter.pre()` handlers.
@@ -108,7 +220,7 @@ export interface Route<Path extends string> {
     readonly regex: RegExp;
     readonly paramNames: ReadonlyArray<string>;
     readonly params: ReadonlyArray<CompiledParam>;
-    readonly handler: RouteHandler<Path>;
+    readonly handler: RouteHandler<Path, any, any, any>;
     readonly method: RequestMethods;
     readonly isCatchAll: boolean;
     readonly isOptional: boolean;
@@ -120,7 +232,7 @@ export interface Route<Path extends string> {
  */
 interface NestedRouter {
     readonly prefix: string;
-    readonly router: ServiceRouter;
+    readonly router: ServiceRouter<any, any>;
     readonly regex: RegExp;
     readonly paramNames: ReadonlyArray<string>;
     readonly params: ReadonlyArray<CompiledParam>;
@@ -213,7 +325,7 @@ export interface Service<
      */
     readonly name: T;
     readonly local?: ((...args: Args) => L) | L;
-    readonly route?: Partial<Record<RequestMethods, ServiceHandler>> | ServiceRouter | ServiceHandler;
+    readonly route?: Partial<Record<RequestMethods, ServiceHandler>> | ServiceRouter<any, any> | ServiceHandler;
     /**
      * @important Make sure this is side effect free.
      */
@@ -445,6 +557,34 @@ const matchPattern = (
 };
 
 /**
+ * Normalize a handler return value: Responses pass through, `undefined` becomes `204`,
+ * anything else is sent as JSON.
+ */
+const toResponse = (value: unknown): Response => {
+    if (value instanceof Response) return value;
+    if (value === undefined) return new Response(null, {status: 204});
+    return json(value);
+};
+
+/**
+ * Wrap a handler so params/query/body are validated (and replaced by the schema outputs) first.
+ */
+const withSchemas = (schemas: RouteSchemas, handler: RouteHandler<any, any, any, any>): RouteHandler<any, any, any, any> =>
+    async (event) => {
+        let validated: Record<string, unknown>;
+        try {
+            validated = {};
+            if (schemas.params) validated.params = await validateSchema('params', schemas.params, event.params);
+            if (schemas.query) validated.query = await validateSchema('query', schemas.query, searchParamsToObject(event.url.searchParams));
+            if (schemas.body) validated.body = await validateSchema('body', schemas.body, await readRequestBody(event.request));
+        } catch (err) {
+            if (err instanceof SchemaValidationError) return err.toResponse();
+            throw err;
+        }
+        return handler({...event, ...validated} as any);
+    };
+
+/**
  * A minimal, fast router for service-relative routing.
  *
  * Optimizations:
@@ -452,7 +592,13 @@ const matchPattern = (
  * - Routes and nested routers are sorted once on mutation (not per request)
  * - Param extraction uses stored match + metadata (no extra regex compile per match)
  */
-export class ServiceRouter {
+export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
+    /**
+     * Type-only carrier of this router's route map and context (never set at runtime).
+     * Read by the typed client through `App.Services`.
+     */
+    declare readonly '~types'?: { readonly routes: Routes; readonly context: Ctx };
+
     private _routes: Route<any>[] = [];
     private _nestedRouters: NestedRouter[] = [];
     private preHandlers: PreRouteHandler[] = [];
@@ -487,40 +633,26 @@ export class ServiceRouter {
         return this._nestedRouters;
     }
 
-    /** Register a GET handler. */
-    GET<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('GET', path, handler);
-    }
+    /** Register a GET handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly GET: RouteRegistrar<'GET', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('GET', path, a, b);
 
-    /** Register a PUT handler. */
-    PUT<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('PUT', path, handler);
-    }
+    /** Register a PUT handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly PUT: RouteRegistrar<'PUT', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('PUT', path, a, b);
 
-    /** Register a POST handler. */
-    POST<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('POST', path, handler);
-    }
+    /** Register a POST handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly POST: RouteRegistrar<'POST', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('POST', path, a, b);
 
-    /** Register a PATCH handler. */
-    PATCH<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('PATCH', path, handler);
-    }
+    /** Register a PATCH handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly PATCH: RouteRegistrar<'PATCH', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('PATCH', path, a, b);
 
-    /** Register a DELETE handler. */
-    DELETE<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('DELETE', path, handler);
-    }
+    /** Register a DELETE handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly DELETE: RouteRegistrar<'DELETE', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('DELETE', path, a, b);
 
-    /** Register a HEAD handler. */
-    HEAD<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('HEAD', path, handler);
-    }
+    /** Register a HEAD handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly HEAD: RouteRegistrar<'HEAD', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('HEAD', path, a, b);
 
-    /** Register an OPTIONS handler. */
-    OPTIONS<Path extends string>(path: Path, handler: RouteHandler<Path>): this {
-        return this.addHandler('OPTIONS', path, handler);
-    }
+    /** Register an OPTIONS handler: `(path, handler)` or `(path, schemas, handler)`. */
+    readonly OPTIONS: RouteRegistrar<'OPTIONS', Routes, Ctx> = (path: string, a: any, b?: any) => this.register('OPTIONS', path, a, b);
 
     /**
      * Register a pre-dispatch hook.
@@ -578,7 +710,10 @@ export class ServiceRouter {
      *
      * Prefix supports dynamic segments (e.g. `/users/[id]`).
      */
-    use<Prefix extends string>(prefix: Prefix, router: ServiceRouter): this {
+    use<Prefix extends string, Child extends RouteDefs = {}>(
+        prefix: Prefix,
+        router: ServiceRouter<Child, any>
+    ): ServiceRouter<Routes & PrefixRoutes<Prefix, Child>, Ctx> {
         const normalizedPrefix = this.normalizePrefix(prefix);
         const prefixRegex = compilePattern(normalizedPrefix, 'prefix');
 
@@ -594,16 +729,23 @@ export class ServiceRouter {
         });
 
         this.nestedSorted = false;
-        return this;
+        return this as any;
     }
 
     /**
      * Register a SvelteKit `Action`-style handler under POST, returning an Action JSON Response.
      */
-    action<Path extends string, OutputData extends Record<string, any> = Record<string, any>>(
+    action<Path extends string, OutputData extends Record<string, any> | void = Record<string, any>>(
         path: Path,
-        handler: ActionHandler<Path, OutputData>
-    ): this {
+        handler: ActionHandler<Path, OutputData & Record<string, any>>
+    ): ServiceRouter<Routes & {
+        [K in `POST ${Path}`]: {
+            readonly params: ExtractPathParams<Path>;
+            readonly query: undefined;
+            readonly body: FormData | Record<string, unknown>;
+            readonly output: { type: 'success'; status: number; data: Exclude<OutputData, void> };
+        }
+    }, Ctx> {
         return this.addHandler(
             'POST',
             path,
@@ -617,15 +759,19 @@ export class ServiceRouter {
                 }
             },
             true
-        );
+        ) as any;
     }
 
     /**
      * Register one handler for all HTTP methods.
      */
-    USE<Path extends string>(path: Path, handler: RouteHandler<Path>, methods: RequestMethods[] = ['GET', 'PUT', 'POST', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']): this {
+    USE<Path extends string, Out = Response, M extends RequestMethods = RequestMethods>(
+        path: Path,
+        handler: RouteHandler<Path, {}, Out, Ctx>,
+        methods: M[] = ['GET', 'PUT', 'POST', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'] as M[]
+    ): ServiceRouter<Routes & RouteEntry<M, Path, {}, Out>, Ctx> {
         for (const method of methods) this.addHandler(method, path, handler);
-        return this;
+        return this as any;
     }
 
     /**
@@ -751,12 +897,20 @@ export class ServiceRouter {
     }
 
     /**
+     * Shared implementation of the method registrars (`GET`, `POST`, ...).
+     */
+    private register(method: RequestMethods, path: string, schemasOrHandler: any, maybeHandler?: any): any {
+        if (typeof schemasOrHandler === 'function') return this.addHandler(method, path, schemasOrHandler);
+        return this.addHandler(method, path, withSchemas(schemasOrHandler as RouteSchemas, maybeHandler));
+    }
+
+    /**
      * Add a new route handler to the router.
      */
     private addHandler<Path extends string>(
         method: RequestMethods,
         path: Path,
-        handler: RouteHandler<Path>,
+        handler: RouteHandler<Path, any, any, any>,
         isAction: boolean = false
     ): this {
         const {regex, params, paramNames, isCatchAll, isOptional, priority} = compilePattern(path, 'route');
@@ -882,11 +1036,13 @@ export class ServiceRouter {
 
                 const enhancedEvent = {
                     ...event,
+                    context: (event as any).context ?? {},
                     params: {...event.params, ...match.params},
                     route: {...event.route, id: route.path}
                 } as ServiceRequestEvent;
 
-                return route.handler(enhancedEvent as any);
+                const result = route.handler(enhancedEvent as any);
+                return result instanceof Promise ? result.then(toResponse) : toResponse(result);
             }
             return null;
         };
@@ -1456,7 +1612,10 @@ export class ServiceManager {
  * `<form action>` targets with `use:enhance`, and parsed with `deserialize` from `$app/forms`.
  */
 export const Action = {
-    success: (code: number = 200, data?: Record<string, any>): Response =>
+    success: <T extends Record<string, any> | undefined = undefined>(
+        code: number = 200,
+        data?: T
+    ): TypedResponse<{ type: 'success'; status: number; data: T }> =>
         new Response(
             JSON.stringify({
                 data: data ? stringify(data) : undefined,
@@ -1469,7 +1628,7 @@ export const Action = {
             }
         ),
 
-    redirect: (code: number = 302, location: string): Response =>
+    redirect: (code: number = 302, location: string): TypedResponse<never> =>
         new Response(
             JSON.stringify({
                 location,
@@ -1486,7 +1645,7 @@ export const Action = {
      * `error` carries the plain `App.Error` (what SvelteKit's `enhance`/`applyAction` read);
      * `data` keeps the devalue-encoded copy for backwards compatibility.
      */
-    error: (code: number = 500, err: App.Error): Response =>
+    error: (code: number = 500, err: App.Error): TypedResponse<never> =>
         new Response(
             JSON.stringify({
                 error: err,
@@ -1500,7 +1659,7 @@ export const Action = {
             }
         ),
 
-    fail: (code: number = 400, data: Record<string, any>): Response =>
+    fail: (code: number = 400, data: Record<string, any>): TypedResponse<never> =>
         new Response(
             JSON.stringify({
                 data: stringify(data),
@@ -1571,7 +1730,7 @@ export const Proxy = WebProxyServer;
 /** Export middleware helper. */
 export const middleware = mWare;
 
-export {fail, error, json, text, html, file, isHttpErrorLike, isRedirectLike, createRequestEvent, controlFlowToResponse} from './helpers/index.js';
+export {fail, error, json, text, html, file, isHttpErrorLike, isRedirectLike, createRequestEvent, controlFlowToResponse, SchemaValidationError} from './helpers/index.js';
 export type * from './helpers/index.js';
 
 /** @deprecated Use `WebHTTPServer`. */

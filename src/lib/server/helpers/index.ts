@@ -14,4 +14,7 @@ export type * from './WebProxyServer.js';
 export * from './utils.js';
 
 export { createRequestEvent, controlFlowToResponse } from './event.js';
+
+export { SchemaValidationError } from './schema.js';
+export type * from './schema.js';
 export type * from './event.js';

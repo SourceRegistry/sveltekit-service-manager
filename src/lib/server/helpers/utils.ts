@@ -4,6 +4,17 @@ export type Enumerate<N extends number, Acc extends number[] = []> = Acc['length
 
 export type Range<F extends number, T extends number> = Exclude<Enumerate<T>, Enumerate<F>>;
 
+declare const typedResponseData: unique symbol;
+
+/**
+ * A `Response` that carries the type of its (successful) body at the type level only.
+ *
+ * Returned by `json()`, `text()`, `html()` and `Action.success()`, so the typed client can infer
+ * what a route returns. Error helpers (`fail()`, `error()`, `Action.fail()`, ...) return
+ * `TypedResponse<never>` so they don't widen a route's output type.
+ */
+export type TypedResponse<T> = Response & { readonly [typedResponseData]?: T };
+
 /**
  * Create a JSON response.
  *
@@ -11,7 +22,7 @@ export type Range<F extends number, T extends number> = Exclude<Enumerate<T>, En
  * - Sets Content-Length using UTF-8 byte length
  * - Safely handles null/undefined and objects with toJSON()
  */
-export const json = (data: unknown, init: ResponseInit = {}): Response => {
+export const json = <T>(data: T, init: ResponseInit = {}): TypedResponse<T> => {
     const serialized =
         data != null && typeof data === 'object' && 'toJSON' in (data as any) && typeof (data as any).toJSON === 'function'
             ? JSON.stringify((data as any).toJSON())
@@ -34,7 +45,7 @@ export const json = (data: unknown, init: ResponseInit = {}): Response => {
  * Notes:
  * - Sets Content-Length using UTF-8 byte length
  */
-export const text = (data: string | { toString(): string }, init: ResponseInit = {}): Response => {
+export const text = (data: string | { toString(): string }, init: ResponseInit = {}): TypedResponse<string> => {
     const body = data.toString();
     const headers = new Headers(init.headers);
     if (!headers.has('Content-Type')) headers.set('Content-Type', 'text/plain; charset=utf-8');
@@ -90,7 +101,7 @@ export const file = (
 /**
  * Create a text/html response.
  */
-export const html = (data: string | { toString(): string }, init: ResponseInit = {}): Response => {
+export const html = (data: string | { toString(): string }, init: ResponseInit = {}): TypedResponse<string> => {
     const body = data.toString();
     const headers = new Headers(init.headers);
     if (!headers.has('Content-Type')) headers.set('Content-Type', 'text/html; charset=utf-8');
@@ -104,7 +115,7 @@ export const html = (data: string | { toString(): string }, init: ResponseInit =
 export const fail = (
     data: unknown,
     init: Omit<ResponseInit, 'status'> & { status?: Range<400, 499> } = {}
-): Response => json(data, {...init, status: init.status ?? 400});
+): TypedResponse<never> => json(data, {...init, status: init.status ?? 400}) as TypedResponse<never>;
 
 
 /**
@@ -113,4 +124,4 @@ export const fail = (
 export const error = (
     data: unknown,
     init: Omit<ResponseInit, 'status'> & { status?: Range<500, 599> } = {}
-): Response => json(data, {...init, status: init.status ?? 500});
+): TypedResponse<never> => json(data, {...init, status: init.status ?? 500}) as TypedResponse<never>;
