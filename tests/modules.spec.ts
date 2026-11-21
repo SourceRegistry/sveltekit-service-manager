@@ -832,6 +832,64 @@ describe("ServiceManager.Load HMR integration", () => {
         const res = await endpoint.GET(mockGatewayEvent({ service: name, rest: "/v" }));
         expect(await res.text()).toBe("v2");
     });
+
+    const mockHot = () => ({ hot: { data: {}, accept: vi.fn(), dispose: vi.fn() } }) as any;
+
+    it("swaps in a re-executed module's new definition (SSR full reload)", async () => {
+        const name = uid("reexec");
+        let cleanedV1 = 0;
+        const v1 = { name, cleanup: () => void cleanedV1++, route: Router().GET("/v", () => new Response("v1")) };
+        const v2 = { name, route: Router().GET("/v", () => new Response("v2")) };
+
+        await loadService(v1, mockHot());
+        // the edited module re-executes and registers a new object under the same name
+        const registered = await ServiceManager.Load(v2, mockHot());
+
+        expect(registered).toBe(v2);
+        expect(ServiceManager.Get(name)).toBe(v2);
+        expect(cleanedV1).toBe(1);
+        // the old router was reset, the new one serves
+        await expect(() => v1.route.handle(mockServiceEvent("/v"))).rejects.toMatchObject({ status: 404 });
+
+        const gateway = createGateway({ accessKey: uid("gw"), access: [name as any] });
+        expect(await (await gateway.endpoint.GET(mockGatewayEvent({ service: name, rest: "/v" }))).text()).toBe("v2");
+    });
+
+    it("does not double-reload when accept fires after re-execution", async () => {
+        const name = uid("reexec2");
+        let cleaned = 0;
+        const v1Module = mockHot();
+        const v1 = { name, cleanup: () => void cleaned++, route: Router().GET("/", () => new Response("v1")) };
+        await loadService(v1, v1Module);
+
+        const v2 = { name, cleanup: () => void cleaned++, route: Router().GET("/", () => new Response("v2")) };
+        const v2Default = ServiceManager.Load(v2, mockHot());
+        await v2Default;
+
+        const acceptCb = v1Module.hot.accept.mock.calls[0][0];
+        await acceptCb({ default: v2Default });
+
+        expect(cleaned).toBe(1); // only v1 was cleaned up
+        expect(ServiceManager.Get(name)).toBe(v2);
+        expect(await (await v2.route.request("/")).text()).toBe("v2");
+    });
+
+    it("keeps a router shared between old and new definitions", async () => {
+        const name = uid("shared");
+        const shared = Router().GET("/", () => new Response("shared"));
+        await loadService({ name, route: shared }, mockHot());
+        await ServiceManager.Load({ name, route: shared, local: 1 }, mockHot());
+
+        expect(await (await shared.request("/")).text()).toBe("shared");
+    });
+
+    it("keeps the first registration outside HMR", async () => {
+        const name = uid("dupe");
+        const first = { name, local: 1 };
+        await loadService(first);
+        await ServiceManager.Load({ name, local: 2 });
+        expect(ServiceManager.Get(name)).toBe(first);
+    });
 });
 
 describe("middleware()", () => {

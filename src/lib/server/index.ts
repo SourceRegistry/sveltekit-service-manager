@@ -1310,9 +1310,45 @@ export class ServiceManager {
             return svc as S;
         })();
 
-        // If already registered, just return (important: don't register HMR twice)
-        if (instance.services.has(_service.name)) return _service;
+        const hot = module?.hot ?? _service.hmr?.hot;
 
+        // Same definition registered again: nothing to do (important: don't register HMR twice).
+        const existing = instance.services.get(_service.name);
+        if (existing === _service) return _service;
+
+        // A *different* definition under a registered name. Outside HMR, the first registration wins.
+        // During HMR this is the edited module re-executing (Vite does not treat library-registered
+        // `hot.accept` as a boundary, so SSR re-runs the module): swap the new definition in.
+        let releaseGate: (() => void) | undefined;
+        if (existing) {
+            if (!hot) return _service;
+            const name = _service.name;
+            instance.reloadGates.set(name, new Promise<void>((resolve) => {
+                releaseGate = () => {
+                    instance.reloadGates.delete(name);
+                    resolve();
+                };
+            }));
+            // Keep a router the new definition still uses (e.g. imported from an unchanged module).
+            await ServiceManager.Reload(name, {resetRouter: existing.route !== _service.route});
+        }
+
+        try {
+            await ServiceManager.register(_service);
+        } finally {
+            releaseGate?.();
+        }
+
+        if (hot) ServiceManager.attachHmr(_service, hot, module);
+
+        return _service;
+    }
+
+    /**
+     * Register a service and its dependencies, running `load()` hooks.
+     */
+    private static async register(_service: Service): Promise<void> {
+        const instance = ServiceManager.instance;
         const loadingStack = new Set<string>();
 
         const loadServiceRecursively = async (svc: Service): Promise<void> => {
@@ -1353,54 +1389,54 @@ export class ServiceManager {
         };
 
         await loadServiceRecursively(_service);
+    }
 
-        // -------------------------
-        // ✅ Vite HMR integration
-        // -------------------------
-        const hot = module?.hot ?? _service.hmr?.hot;
-        if (hot) {
-            // Store the service name in hot data so disposal can clean it
-            hot.data.serviceName = _service.name;
+    /**
+     * Wire Vite HMR hooks for a registered service.
+     */
+    private static attachHmr(_service: Service, hot: NonNullable<ViteImportMeta['hot']>, module?: ViteImportMeta): void {
+        const instance = ServiceManager.instance;
+        // Store the service name in hot data so disposal can clean it
+        hot.data.serviceName = _service.name;
 
-            // NOTE: dispose runs synchronously the moment Vite invalidates this module
-            // (i.e. as soon as the file is saved), while accept only resolves once the
-            // replacement module has finished recompiling — a real wall-clock gap. So we
-            // must NOT unregister the service here; doing so would leave the gateway with
-            // no entry for this service name for the entire recompile window, turning every
-            // in-flight request into a spurious 404/403. Reload + unregister happens in
-            // accept instead, right before the replacement is ready, and is gated so any
-            // request racing that tiny window waits instead of erroring.
-            hot.dispose(() => {
-            });
+        // NOTE: dispose runs synchronously the moment Vite invalidates this module
+        // (i.e. as soon as the file is saved), while accept only resolves once the
+        // replacement module has finished recompiling — a real wall-clock gap. So we
+        // must NOT unregister the service here; doing so would leave the gateway with
+        // no entry for this service name for the entire recompile window, turning every
+        // in-flight request into a spurious 404/403. Reload + unregister happens in
+        // accept instead, right before the replacement is ready, and is gated so any
+        // request racing that tiny window waits instead of erroring.
+        hot.dispose(() => {
+        });
 
-            // When the module updates, accept it and re-load the updated default export
-            hot.accept(async (newModule: any) => {
-                const name = _service.name;
+        // When the module updates, accept it and re-load the updated default export
+        hot.accept(async (newModule: any) => {
+            const name = _service.name;
 
-                let release: () => void = () => {
-                };
-                instance.reloadGates.set(name, new Promise<void>((resolve) => {
-                    release = resolve;
-                }));
+            let release: () => void = () => {
+            };
+            instance.reloadGates.set(name, new Promise<void>((resolve) => {
+                release = resolve;
+            }));
 
-                try {
-                    // newModule is the updated module namespace (or undefined)
-                    await ServiceManager.Reload(name);
+            try {
+                // newModule is the updated module namespace (or undefined). Support either:
+                //  - export default await ServiceManager.Load(...)
+                //  - export default ServiceManager.Load(...).finally(...)
+                //  - export default { name, route, ... }
+                let next = await (newModule?.default ?? newModule);
+                if (next && typeof next === 'object' && 'default' in next) next = await next.default;
+                const current = instance.services.get(name);
+                if (!next || current === next) return; // already swapped in by re-execution
 
-                    const next = newModule?.default ?? newModule;
-                    // Support either:
-                    //  - export default await ServiceManager.Load(...)
-                    //  - export default ServiceManager.Load(...).finally(...)
-                    //  - export default { name, route, ... }
-                    await ServiceManager.Load(next, module);
-                } finally {
-                    instance.reloadGates.delete(name);
-                    release();
-                }
-            });
-        }
-
-        return _service;
+                await ServiceManager.Reload(name, {resetRouter: current?.route !== next.route});
+                await ServiceManager.Load(next, module);
+            } finally {
+                instance.reloadGates.delete(name);
+                release();
+            }
+        });
     }
 
 
@@ -1409,7 +1445,7 @@ export class ServiceManager {
      * - Runs cleanup() if present
      * - Removes service from registry
      */
-    static async Reload(name: string): Promise<void> {
+    static async Reload(name: string, options: { resetRouter?: boolean } = {}): Promise<void> {
         const instance = ServiceManager.instance;
         const service = instance.services.get(name);
         if (!service) return;
@@ -1424,7 +1460,7 @@ export class ServiceManager {
         }
 
         // unregister router routes (critical for HMR)
-        if (service.route instanceof ServiceRouter) {
+        if (options.resetRouter !== false && service.route instanceof ServiceRouter) {
             try {
                 service.route.reset();
             } catch (err) {
