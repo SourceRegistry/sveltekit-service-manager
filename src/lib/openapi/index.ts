@@ -96,15 +96,19 @@ export interface GatewayOpenAPIOptions extends Omit<OpenAPIOptions, 'services' |
     /** Required here or in the app-wide settings ({@link ServiceManager.Configure}). */
     info?: OpenAPIOptions['info'];
     /**
-     * Last path segment the document is served at, next to the services: `/api/v1/openapi.json`
-     * for a single-service `Base(() => Api)` in `api/v1/[...catch]`, or
-     * `/api/v1/services/openapi.json` for a `[service_name]` gateway.
+     * Path the document is served at, next to the services: `/api/v1/openapi.json` for a
+     * single-service `Base(() => Api)` in `api/v1/[...catch]`, or `/api/v1/services/openapi.json`
+     * for a `[service_name]` gateway. It may have several segments (`docs/openapi.json`); leading
+     * and trailing slashes are ignored, and an empty path means the default.
      * @default 'openapi.json'
      */
     path?: string;
     /**
-     * Services to document. Defaults to the gateway's selected service (custom `selector`) or its
-     * access list (`[service_name]` gateway), mounted where the gateway serves them.
+     * Services to document. Defaults to the gateway's access list on a `[service_name]` gateway,
+     * or to the selected service on a gateway with another selector, mounted where the gateway
+     * serves them. Services the gateway doesn't expose, and names not registered yet, are left out.
+     * On a gateway with a selector other than `ServiceSelector.params`, only its own `services`
+     * apply, not the app-wide ones.
      */
     services?: OpenAPIOptions['services'];
 }
@@ -163,9 +167,11 @@ const resolveService = (entry: ServiceRef | OpenAPIServiceMount, entryPoint: str
     const ref = mount ? mount.service : (entry as ServiceRef);
     const service = typeof ref === 'string' ? ServiceManager.Get(ref as string) as Service | undefined : ref;
     if (!service) throw new Error(`OpenAPI: service '${String(ref)}' is not registered.`);
+    // Path keys must start with '/': `api/v1/` and `/api/v1` both become `/api/v1` (`/` becomes '').
+    const mountPath = mount?.path.replace(/^\/*/, '/').replace(/\/+$/, '');
     return {
         service,
-        basePath: mount ? mount.path.replace(/\/$/, '') : `${entryPoint}/${service.name}`,
+        basePath: mountPath ?? `${entryPoint}/${service.name}`,
         tag: mount?.tag ?? service.name
     };
 };
