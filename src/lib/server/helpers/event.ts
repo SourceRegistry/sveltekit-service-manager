@@ -155,10 +155,11 @@ export const createRequestEvent = (request: Request, options: CreateRequestEvent
 };
 
 /**
- * Convert SvelteKit control-flow errors (`error()`, `redirect()`) into Responses, like SvelteKit does
- * for endpoints. Returns `null` for anything else.
+ * Convert thrown control flow into a Response: a thrown `Response` as is, and SvelteKit's
+ * `error()` / `redirect()` like SvelteKit does for endpoints. Returns `null` for anything else.
  */
 export const controlFlowToResponse = (err: unknown): Response | null => {
+    if (err instanceof Response) return err;
     if (isHttpError(err)) {
         const body = (err.body ?? {message: 'HttpError'}) as any;
         return new Response(JSON.stringify(body), {

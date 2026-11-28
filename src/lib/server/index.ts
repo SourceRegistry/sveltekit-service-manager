@@ -829,39 +829,48 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
 
     /**
      * Handle a service-relative request by matching nested routers first, then local routes.
+     *
+     * A `Response` thrown by a pre-hook or a route handler is answered like a returned one
+     * (and still passes the post-hooks), as `middleware()` already does. Anything else that
+     * is thrown propagates.
      */
     public async handle(event: ServiceRequestEvent): Promise<Response> {
         let currentEvent: ServiceRequestEvent = event;
         let response: Response | null = null;
 
-        for (const hook of this.preHandlers) {
-            const result = await hook(currentEvent);
-            if (!result) continue;
+        try {
+            for (const hook of this.preHandlers) {
+                const result = await hook(currentEvent);
+                if (!result) continue;
 
-            if (result instanceof Response) {
-                response = result;
-                break;
+                if (result instanceof Response) {
+                    response = result;
+                    break;
+                }
+
+                currentEvent = result;
             }
 
-            currentEvent = result;
-        }
+            if (!response) {
+                const {url, request} = currentEvent;
+                const method = request.method as RequestMethods;
 
-        if (!response) {
-            const {url, request} = currentEvent;
-            const method = request.method as RequestMethods;
+                // Use the already processed service path from createServiceRequest
+                const path = this.normalizePath(currentEvent.route.service || url.pathname);
 
-            // Use the already processed service path from createServiceRequest
-            const path = this.normalizePath(currentEvent.route.service || url.pathname);
-
-            // Check nested routers first
-            const nestedResponse = this.handleNestedRouters(currentEvent, path);
-            if (nestedResponse) {
-                response = await nestedResponse;
-            } else {
-                // Sort route lists once if needed
-                if (!this.routesSorted) this.sortRoutes();
-                response = await this.handleLocalRoutes(currentEvent, method, path);
+                // Check nested routers first
+                const nestedResponse = this.handleNestedRouters(currentEvent, path);
+                if (nestedResponse) {
+                    response = await nestedResponse;
+                } else {
+                    // Sort route lists once if needed
+                    if (!this.routesSorted) this.sortRoutes();
+                    response = await this.handleLocalRoutes(currentEvent, method, path);
+                }
             }
+        } catch (err) {
+            if (!(err instanceof Response)) throw err;
+            response = err;
         }
 
         for (const hook of this.postHandlers) {
@@ -1250,6 +1259,8 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
                     }
                 } as ServiceRequestEvent)
             } catch (err) {
+                // A thrown Response is an answer, not a failure (SvelteKit would turn it into a 500).
+                if (err instanceof Response) return err;
                 if (err instanceof ServiceError) throw error(err.status, {message: err.message});
                 throw err;
             }
@@ -1620,6 +1631,8 @@ export class ServiceManager {
 
                 return await handler(serviceRequest);
             } catch (err) {
+                // A thrown Response is an answer, not a failure (SvelteKit would turn it into a 500).
+                if (err instanceof Response) return err;
                 if (err instanceof ServiceError) throw error(err.status, {message: err.message});
                 throw err;
             }

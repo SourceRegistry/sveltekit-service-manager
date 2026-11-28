@@ -21,6 +21,7 @@ import {
     error,
     file,
     createRequestEvent,
+    controlFlowToResponse,
     createGateway,
     defineService,
     registerService,
@@ -326,6 +327,91 @@ describe("ServiceRouter", () => {
 
         router.reset();
         await expect(() => router.handle(mockServiceEvent("/a", { method: "POST" }))).rejects.toMatchObject({ status: 404 });
+    });
+});
+
+describe("thrown Responses", () => {
+    const forbidden = () => Response.json({ message: "Forbidden" }, { status: 403 });
+
+    it("answers with a Response thrown by a route handler", async () => {
+        const router = Router().GET("/zones/[zone]", () => {
+            throw forbidden();
+        });
+        const res = await router.request("/zones/example.org");
+        expect(res.status).toBe(403);
+        expect(await res.json()).toEqual({ message: "Forbidden" });
+    });
+
+    it("answers with a Response thrown after an await", async () => {
+        const router = Router().POST("/body", async ({ request }) => {
+            await request.text();
+            throw Response.json({ message: "Invalid JSON body" }, { status: 400 });
+        });
+        const res = await router.request("/body", { method: "POST", body: "{nope" });
+        expect(res.status).toBe(400);
+    });
+
+    it("answers with a Response thrown by a pre-hook and skips the route", async () => {
+        const route = vi.fn(() => new Response("ok"));
+        const router = Router()
+            .pre(() => {
+                throw new Response("unauthorized", { status: 401 });
+            })
+            .GET("/x", route);
+        const res = await router.request("/x");
+        expect(res.status).toBe(401);
+        expect(route).not.toHaveBeenCalled();
+    });
+
+    it("still runs post-hooks on a thrown Response", async () => {
+        const router = Router()
+            .GET("/x", () => {
+                throw forbidden();
+            })
+            .post((_event, response) => {
+                const next = new Response(response.body, response);
+                next.headers.set("x-post", "1");
+                return next;
+            });
+        const res = await router.request("/x");
+        expect(res.status).toBe(403);
+        expect(res.headers.get("x-post")).toBe("1");
+    });
+
+    it("answers with a Response thrown inside a nested router", async () => {
+        const child = Router().GET("/", () => {
+            throw forbidden();
+        });
+        const res = await Router().use("/nested", child).request("/nested");
+        expect(res.status).toBe(403);
+    });
+
+    it("answers through the gateway endpoint, also for function routes", async () => {
+        const viaRouter = uid("thrown-router");
+        const viaFunction = uid("thrown-fn");
+        await loadService({ name: viaRouter, route: Router().GET("/x", () => { throw forbidden(); }) });
+        await loadService({ name: viaFunction, route: () => { throw forbidden(); } });
+
+        const { endpoint, access } = ServiceManager.Base(undefined, { accessKey: uid("gw") });
+        access(viaRouter as any, viaFunction as any);
+
+        const a = await endpoint.GET(mockGatewayEvent({ service: viaRouter, rest: "/x", method: "GET" }));
+        const b = await endpoint.GET(mockGatewayEvent({ service: viaFunction, rest: "/x", method: "GET" }));
+        expect(a.status).toBe(403);
+        expect(b.status).toBe(403);
+    });
+
+    it("keeps other errors propagating", async () => {
+        const router = Router().GET("/x", () => {
+            throw new Error("boom");
+        });
+        await expect(router.request("/x")).rejects.toThrow("boom");
+    });
+
+    it("controlFlowToResponse passes a Response through", () => {
+        const response = forbidden();
+        expect(controlFlowToResponse(response)).toBe(response);
+        expect(controlFlowToResponse(new Error("x"))).toBeNull();
     });
 });
 
