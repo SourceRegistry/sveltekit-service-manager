@@ -536,36 +536,98 @@ Security-sensitive behavior:
 | --- | --- | --- |
 | `services` | `'src/lib/server/services/**/*.service.{ts,js}'` | Globs (relative to the Vite root) for service modules. Each module's default export must be `registerService(...)` or `ServiceManager.Load(...)`. |
 | `types` | `'src/service-manager.d.ts'` | Where to write the generated `App.Services` declarations, or `false` to skip them. |
+| `openapi` | off | `true` or settings: default OpenAPI settings for gateways that serve a document (see [OpenAPI](#openapi)). |
 
-It provides two things:
+It provides two things, three with `openapi`:
 
 - **`virtual:service-manager`.** Importing it eagerly imports every matched service module, so services register at startup and new files are picked up automatically.
 - **Generated types.** For each service, it reads the literal `name` (the first `name: '...'` after `defineService(`) and declares `App.Services[name]` as the exact type of the module's default export. The file is rewritten on `vite dev`/`build`/`vitest` start and whenever files change during dev. Services whose name isn't a string literal are skipped with a warning; declare those by hand.
+
+- **OpenAPI.** With `openapi`, the virtual module calls `ServiceManager.Configure({ openapi }, { defaults: true })`, with `info` taken from `package.json` unless you set it. As defaults, they never override what `hooks.server.ts` sets, even when the module runs again during dev. Gateways read the settings per request, so they apply from the first one.
 
 Commit the generated file, or run a dev server, build or test before `svelte-check`. `svelte-kit sync` does not run Vite plugins.
 
 ## OpenAPI
 
-`@sourceregistry/sveltekit-service-manager/openapi` builds an OpenAPI 3.1 document from service routers:
+Service routers can be documented as an OpenAPI 3.1 document. Paths, methods and path params come from the routes. Query params and request bodies come from route schemas. Everything else comes from each route's `openapi` docs.
+
+### Serve it
+
+A gateway with `openapi` serves `openapi.json` next to the services it exposes. Gateways without it serve nothing, so you choose which documents are public. Shared settings come from the Vite plugin (or `ServiceManager.Configure`):
 
 ```ts
-// src/routes/api/v1/openapi.json/+server.ts
+// vite.config.ts
+serviceManager({
+    openapi: {
+        info: { title: 'My API' },                 // title and version default to package.json
+        components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } } },
+        security: [{ bearer: [] }]
+    }
+})
+
+// src/routes/api/v1/services/[service_name]/[...catch]/+server.ts
+export const { fallback } = createGateway({ access: ['users'], openapi: true }).endpoint;
+```
+
+| Gateway | Route file | Document |
+| --- | --- | --- |
+| `createGateway({ access: ['users'], openapi: true })` | `api/v1/services/[service_name]/[...catch]` | `/api/v1/services/openapi.json`: the services on its access list |
+| `ServiceManager.Base(() => Api, { accessKey, openapi: true })` + `access('api')` | `api/v1/[...catch]` | `/api/v1/openapi.json`: that service, at `/api/v1/...` |
+
+- **Gateway settings.** `openapi: true` uses the shared settings. An object is merged over them, for example `{ path: 'spec.json' }`. `info` and each kind of `components` are merged key by key; other keys, such as `security` or `tags`, are replaced. `undefined` values are skipped.
+- **Shared `services`.** They apply to gateways that select by route param (the default, or `ServiceSelector.params`). A gateway with another selector documents the service it selected, unless its own `openapi.services` says otherwise. Names that aren't registered yet are left out.
+- **No Vite plugin.** Call `ServiceManager.Configure({ openapi: { info } })` in `hooks.server.ts`, or put all the settings on the gateway.
+- **Converter functions.** Vite settings must be JSON. Add a function such as `toJSONSchema` with `ServiceManager.Configure`, which merges into what the plugin set.
+- **Not behind authentication.** The document is answered before the service runs, so the service's pre-hooks don't apply to it. Only services the gateway exposes are listed, even when `services` names others.
+
+For a document elsewhere, use `openAPIHandler` in a route file of your own, or `createOpenAPIDocument(options)` to get the object, for example to write it to disk at build time:
+
+```ts
+// src/routes/docs/openapi.json/+server.ts
 import { openAPIHandler } from '@sourceregistry/sveltekit-service-manager/openapi';
 import { toJsonSchema } from '@valibot/to-json-schema'; // only needed for libraries without Standard JSON Schema
 
 export const GET = openAPIHandler({
     info: { title: 'My API', version: '1.0.0' },
-    services: ['users', 'billing'], // registered names or service definitions; list only public ones
-    entryPoint: '/api/v1/services',  // default
+    services: ['users', { service: 'api', path: '/api/v1' }], // names, definitions, or mounts at a path of their own
+    entryPoint: '/api/v1/services',  // where named services are mounted; default
     toJSONSchema: (schema) => toJsonSchema(schema as any),
 });
 ```
 
-`createOpenAPIDocument(options)` returns the same document as an object, for example to write it to disk at build time.
+`components`, `security`, `tags` and `externalDocs` are copied into the document. Their `tags` keep their order and get descriptions; route tags are added after them.
 
-- **Paths and methods** come from each `ServiceRouter`, including nested routers. Path params are listed as `{param}`. An optional `[[param]]` produces two paths, one with and one without the segment. Services whose `route` is not a `ServiceRouter` are skipped.
-- **Query params and request bodies** come from route schemas. A schema's own [Standard JSON Schema](https://standardschema.dev) support is used when present (Zod 4.2+, ArkType). Otherwise the `toJSONSchema` converter runs, and without a converter the schema is `{}`. Validated routes also document the `400` validation error response.
-- **Response bodies are not described yet.**
+### Document routes
+
+Add `openapi` next to a route's schemas. It is only read by the generator and adds no validation, so it also works on routes that parse their input by hand:
+
+```ts
+Router()
+    .GET('/health', { openapi: { summary: 'Health check', security: [] } }, () => json({ ok: true }))
+    .POST('/zones', {
+        openapi: {
+            summary: 'Create a zone',
+            tags: ['Zones'],
+            body: { schema: { $ref: '#/components/schemas/ZoneInput' } },   // JSON Schema or a Standard Schema
+            responses: {
+                '201': { description: 'Created', schema: { $ref: '#/components/schemas/Zone' } },
+                '403': 'The token may not create zones'
+            }
+        }
+    }, async ({ request }) => { /* ... */ });
+```
+
+| Field | |
+| --- | --- |
+| `summary`, `description`, `deprecated`, `operationId` | As in OpenAPI. A custom `operationId` names the first path of an optional `[[param]]`; the other gets the params appended. |
+| `tags` | Replaces the service's tag. |
+| `security` | Replaces the document's `security`; `[]` marks the route public. |
+| `body` | `{ schema, description?, required? = true, contentType? = 'application/json' }`, for routes without a `body` schema. With one, only `description` is used. |
+| `responses` | By status code: a description, or `{ description, schema?, contentType? }`. Replaces the generic `200`. A validated route still gets its `400` unless you document one. |
+| `hidden` | Leaves the route out. |
+
+- **Schemas.** A Standard Schema's own [Standard JSON Schema](https://standardschema.dev) support is used when present (Zod 4.2+, ArkType). Otherwise `toJSONSchema` runs, and without a converter the schema is `{}`. Plain JSON Schema objects are used as is.
+- **Skipped services.** Services whose `route` is not a `ServiceRouter` are left out.
 
 ## Node Adapters
 
@@ -640,6 +702,7 @@ callService(name, ...args)               // = ServiceManager.Internal
 ServiceManager.Reload(name)
 ServiceManager.Reset()
 ServiceManager.Registered
+ServiceManager.Configure(config, opts?)  // app-wide settings, e.g. { openapi }; { defaults: true } fills only what isn't set
 GatewayOptions
 ServiceSelectorFn
 
@@ -648,7 +711,8 @@ Router<Context>()
 ServiceRouter<Routes, Context>
 router.derive(fn)
 router.request(input, init?)
-RouteSchemas
+RouteSchemas                             // params, query, body, openapi
+RouteDocs
 StandardSchemaV1
 TypedResponse<T>
 RouteOutput<Out>
@@ -682,6 +746,7 @@ serviceManager(options?)
 // OpenAPI (@sourceregistry/sveltekit-service-manager/openapi)
 createOpenAPIDocument(options)
 openAPIHandler(options)
+GatewayOpenAPIOptions
 
 // Node adapters
 WebProxyServer

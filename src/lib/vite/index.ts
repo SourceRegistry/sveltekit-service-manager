@@ -1,6 +1,7 @@
 import {glob, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {dirname, relative, resolve, sep} from 'node:path';
 import type {Plugin} from 'vite';
+import type {GatewayOpenAPIOptions} from '../openapi/index.js';
 
 export interface ServiceManagerPluginOptions {
     /**
@@ -17,7 +18,24 @@ export interface ServiceManagerPluginOptions {
      * @default 'src/service-manager.d.ts'
      */
     types?: string | false;
+    /**
+     * Default OpenAPI settings for gateways that serve a document. Gateways opt in with their own
+     * `openapi` option (see `GatewayOptions.openapi`); this doesn't turn it on for any of them.
+     * `true` uses the defaults. `info` defaults to the `name` and `version` in the Vite root's
+     * `package.json`.
+     *
+     * Applied when `virtual:service-manager` is imported. Values must be JSON: add functions
+     * such as `toJSONSchema` with `ServiceManager.Configure({ openapi: { toJSONSchema } })`.
+     */
+    openapi?: boolean | VitePluginOpenAPIOptions;
 }
+
+/** {@link ServiceManagerPluginOptions.openapi}: the gateway options that are plain JSON. */
+export type VitePluginOpenAPIOptions = Omit<GatewayOpenAPIOptions, 'toJSONSchema' | 'services' | 'info'> & {
+    info?: Partial<NonNullable<GatewayOpenAPIOptions['info']>>;
+    /** Registered service names to document (default: what each gateway exposes). Each gateway leaves out the ones it doesn't expose. */
+    services?: string[];
+};
 
 /** Import this module (e.g. in `src/hooks.server.ts`) to load every discovered service. */
 export const VIRTUAL_MODULE_ID = 'virtual:service-manager';
@@ -101,12 +119,35 @@ declare module '${VIRTUAL_MODULE_ID}' {}
 };
 
 /**
+ * The plugin's `openapi` option with `info` completed from the root `package.json`
+ * (`undefined` when OpenAPI is off).
+ */
+export const resolveOpenAPIOptions = async (
+    root: string,
+    option: ServiceManagerPluginOptions['openapi']
+): Promise<GatewayOpenAPIOptions | undefined> => {
+    if (!option) return undefined;
+    const settings = option === true ? {} : option;
+    const pkg = await readFile(resolve(root, 'package.json'), 'utf-8')
+        .then((text) => JSON.parse(text) as { name?: string; version?: string; description?: string })
+        .catch(() => ({} as { name?: string; version?: string; description?: string }));
+    const info = {
+        title: pkg.name ?? 'API',
+        version: pkg.version ?? '0.0.0',
+        ...(pkg.description ? {description: pkg.description} : {}),
+        ...settings.info
+    };
+    return {...settings, info};
+};
+
+/**
  * Vite plugin for `@sourceregistry/sveltekit-service-manager`:
  *
  * - **Auto-registration**: `import 'virtual:service-manager'` (e.g. in `src/hooks.server.ts`)
  *   eagerly imports every service module matched by `services`.
  * - **Generated types**: writes `App.Services` declarations for every discovered service to `types`,
  *   kept up to date while the dev server runs. Remove hand-written `App.Services` entries for them.
+ * - **OpenAPI** (`openapi`): default settings for gateways that serve an `openapi.json` (`openapi: true`).
  *
  * ```ts
  * // vite.config.ts
@@ -181,7 +222,16 @@ export const serviceManager = (options: ServiceManagerPluginOptions = {}): Plugi
         load(id) {
             if (id !== RESOLVED_VIRTUAL_MODULE_ID) return;
             const globs = patterns.map((pattern) => (pattern.startsWith('/') || pattern.startsWith('.') ? pattern : `/${pattern}`));
-            return `import.meta.glob(${JSON.stringify(globs)}, { eager: true });\n`;
+            const register = `import.meta.glob(${JSON.stringify(globs)}, { eager: true });\n`;
+            if (!options.openapi) return register;
+            // Vite hoists the glob's imports, so services load before this runs. Gateways read the
+            // settings per request, so they still see it from the first one. `defaults` keeps what
+            // hooks.server.ts set when this module runs again during dev.
+            return resolveOpenAPIOptions(root, options.openapi).then((openapi) =>
+                `import { ServiceManager } from '@sourceregistry/sveltekit-service-manager';\n`
+                + `ServiceManager.Configure({ openapi: ${JSON.stringify(openapi)} }, { defaults: true });\n`
+                + register
+            );
         }
     };
 };

@@ -23,6 +23,7 @@ import {
     type StandardSchemaV1
 } from './helpers/schema.js';
 import {json, type TypedResponse} from './helpers/utils.js';
+import type {GatewayOpenAPIOptions, OpenAPIOptions, OpenAPIServiceMount} from '../openapi/index.js';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -320,7 +321,75 @@ export interface GatewayOptions {
      * Services reachable through this gateway. Equivalent to calling `access(...)` afterwards.
      */
     access?: ReadonlyArray<keyof App.Services>;
+    /**
+     * Serve an OpenAPI document of the exposed services from this gateway, at `openapi.json`
+     * next to them (see {@link GatewayOpenAPIOptions}). Off by default. It is answered before any
+     * service runs, so the service's own pre-hooks (such as authentication) don't apply to it.
+     *
+     * `true` uses the app-wide settings of {@link ServiceManager.Configure} (or the Vite plugin's
+     * `openapi` option); an object is merged over them (`info` and each kind of `components`
+     * key by key).
+     */
+    openapi?: boolean | GatewayOpenAPIOptions;
 }
+
+/**
+ * App-wide settings, see {@link ServiceManager.Configure}.
+ */
+export interface ServiceManagerConfig {
+    /**
+     * Default settings for gateways that serve an OpenAPI document. This doesn't turn the
+     * document on: each gateway opts in with its own `openapi` option (see
+     * {@link GatewayOptions.openapi}). The Vite plugin's `openapi` option sets this from
+     * `virtual:service-manager`. `false` clears them.
+     */
+    openapi?: GatewayOpenAPIOptions | false;
+}
+
+/** `value` without its `undefined` properties, so spreading it doesn't erase what it's merged over. */
+const definedProps = <T extends object>(value: T): Partial<T> =>
+    Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>;
+
+/**
+ * `over` merged over `base`: top-level keys are replaced, except `info` and each kind of
+ * `components` (`schemas`, `securitySchemes`, ...), which are merged key by key. `undefined`
+ * values in `over` are skipped.
+ */
+const mergeOpenAPIOptions = (
+    base: GatewayOpenAPIOptions | undefined,
+    over: GatewayOpenAPIOptions
+): GatewayOpenAPIOptions => {
+    const merged: GatewayOpenAPIOptions = {...base, ...definedProps(over)};
+    if (base?.info && over.info) merged.info = {...base.info, ...definedProps(over.info)};
+    if (base?.components && over.components) {
+        const components: Record<string, Record<string, unknown>> = {...base.components};
+        for (const [kind, entries] of Object.entries(over.components)) {
+            if (entries) components[kind] = {...base.components[kind], ...definedProps(entries)};
+        }
+        merged.components = components;
+    }
+    return merged;
+};
+
+/** `over` merged over `base` (see {@link ServiceManager.Configure}). */
+const mergeConfig = (base: ServiceManagerConfig, over: ServiceManagerConfig): ServiceManagerConfig => ({
+    ...base,
+    ...definedProps(over),
+    openapi: over.openapi === undefined ? base.openapi
+        : over.openapi && base.openapi ? mergeOpenAPIOptions(base.openapi, over.openapi)
+        : over.openapi
+});
+
+/** Selectors made by `ServiceManager.ServiceSelector.params`, with the param they read. */
+const paramSelectors = new WeakMap<ServiceSelectorFn, string>();
+
+type OpenAPIServiceEntry = OpenAPIOptions['services'][number];
+
+const isOpenAPIMount = (entry: OpenAPIServiceEntry): entry is OpenAPIServiceMount =>
+    typeof entry === 'object' && 'path' in entry && 'service' in entry;
+
+/** The service an OpenAPI `services` entry refers to: a registered name or a definition. */
+const openAPIServiceRef = (entry: OpenAPIServiceEntry) => isOpenAPIMount(entry) ? entry.service : entry;
 
 /**
  * Service definition used by {@link ServiceManager.Load}.
@@ -964,7 +1033,9 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
     private register(method: RequestMethods, path: string, schemasOrHandler: any, maybeHandler?: any): any {
         if (typeof schemasOrHandler === 'function') return this.addHandler(method, path, schemasOrHandler);
         const schemas = schemasOrHandler as RouteSchemas;
-        return this.addHandler(method, path, withSchemas(schemas, maybeHandler), false, schemas);
+        // Docs alone (`{ openapi }`) need no validation wrapper.
+        const validates = Boolean(schemas.params || schemas.query || schemas.body);
+        return this.addHandler(method, path, validates ? withSchemas(schemas, maybeHandler) : maybeHandler, false, schemas);
     }
 
     /**
@@ -1284,6 +1355,7 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
 export class ServiceManager {
     private static readonly instance = new ServiceManager();
     private static anonAccessKeyCounter = 0;
+    private config: ServiceManagerConfig = {};
     private readonly services = new Map<string, Service>();
     private readonly loadingPromises = new Map<string, Promise<void>>();
 
@@ -1512,6 +1584,30 @@ export class ServiceManager {
     }
 
     /**
+     * Set app-wide settings, such as the default OpenAPI settings of gateways that serve a
+     * document. Each call merges into the current settings (an `openapi` object into the current
+     * one, like a gateway's own settings), so the Vite plugin's settings can be extended in
+     * `hooks.server.ts`, e.g. with a `toJSONSchema` converter.
+     *
+     * With `{ defaults: true }`, `config` goes under the current settings instead of over them,
+     * so it only fills what isn't set yet. The Vite plugin uses this, so a re-run of
+     * `virtual:service-manager` during dev doesn't undo settings made in `hooks.server.ts`.
+     *
+     * ```ts
+     * ServiceManager.Configure({ openapi: { info: { title: 'API', version: '1.0.0' } } });
+     * ```
+     */
+    static Configure(config: ServiceManagerConfig, options: { defaults?: boolean } = {}): void {
+        const current = ServiceManager.instance.config;
+        ServiceManager.instance.config = options.defaults ? mergeConfig(config, current) : mergeConfig(current, config);
+    }
+
+    /** The settings of {@link ServiceManager.Configure}. */
+    static get Config(): Readonly<ServiceManagerConfig> {
+        return ServiceManager.instance.config;
+    }
+
+    /**
      * A registered service definition by name, or `undefined`.
      */
     static Get<T extends keyof App.Services>(name: T): App.Services[T] | undefined;
@@ -1524,15 +1620,20 @@ export class ServiceManager {
      * Helpers to select a service name from params or querystring.
      */
     static readonly ServiceSelector = {
-        params: (name: string = 'service_name') => async (event: RequestEvent): Promise<Service> => {
-            // @ts-ignore
-            const serviceName = event.params[name];
-            if (!serviceName) throw error(400, {message: `Service parameter '${name}' is required`});
+        params: (name: string = 'service_name'): ServiceSelectorFn => {
+            const selector = async (event: RequestEvent): Promise<Service> => {
+                // @ts-ignore
+                const serviceName = event.params[name];
+                if (!serviceName) throw error(400, {message: `Service parameter '${name}' is required`});
 
-            const service = await ServiceManager.resolveService(serviceName);
-            if (!service) throw error(404, {message: `Service '${serviceName}' not found`});
+                const service = await ServiceManager.resolveService(serviceName);
+                if (!service) throw error(404, {message: `Service '${serviceName}' not found`});
 
-            return service;
+                return service;
+            };
+            // Lets a gateway serve its OpenAPI document in place of a service name.
+            paramSelectors.set(selector, name);
+            return selector;
         },
         query: (name: string = 'service_name') => async (event: RequestEvent): Promise<Service> => {
             const serviceName = event.url.searchParams.get(name);
@@ -1588,6 +1689,8 @@ export class ServiceManager {
             ? {...maybeOptions, selector: selectorOrOptions}
             : {...maybeOptions, ...selectorOrOptions};
         const serviceSelector = options.selector ?? ServiceManager.ServiceSelector.params('service_name');
+        /** The param a `[service_name]`-style gateway reads the service name from. */
+        const nameParam = paramSelectors.get(serviceSelector);
         const instance = ServiceManager.instance;
 
         // Each call site gets its own isolated allowlist unless it opts into sharing
@@ -1604,8 +1707,65 @@ export class ServiceManager {
             for (const name of options.access) accessList.add(name as string);
         }
 
+        /**
+         * The OpenAPI document, when `event` asks for it (see {@link GatewayOptions.openapi}).
+         * `selected` is the service the gateway's selector picked (already checked against the
+         * access list). Gateways that select by a route param look before selecting, since the
+         * document takes the place of a service name.
+         */
+        const openAPIResponse = async (event: RequestEvent, selected?: Service): Promise<Response | undefined> => {
+            if (!options.openapi) return;
+            if (event.request.method !== 'GET' && event.request.method !== 'HEAD') return;
+            // Read per request: Configure() may run after this gateway is created (or on HMR).
+            const shared = instance.config.openapi || undefined;
+            const settings = options.openapi === true ? shared : mergeOpenAPIOptions(shared, options.openapi);
+            const {path: rawPath, services, ...document} = settings ?? {};
+            const path = (rawPath ?? '').replace(/^\/+|\/+$/g, '') || 'openapi.json';
+            const {route} = ServiceManager.createServiceRequest(event);
+            let documented: OpenAPIServiceEntry[];
+            let entryPoint: string | undefined;
+
+            if (selected) {
+                // One service mounted here: the document sits among its routes. Only the
+                // gateway's own `services` apply: shared ones are meant for `[service_name]` gateways.
+                if (route.service !== `/${path}`) return;
+                const own = typeof options.openapi === 'object' ? options.openapi.services : undefined;
+                documented = own
+                    ? own.map((entry) => isOpenAPIMount(entry) ? entry : {service: entry, path: route.base})
+                    : [{service: selected, path: route.base}];
+            } else {
+                // `[service_name]` gateway: the document's first segment takes the place of a service name.
+                const [first, ...rest] = path.split('/');
+                // @ts-ignore
+                if (event.params[nameParam] !== first || !route.base.endsWith(`/${first}`)) return;
+                if (route.service !== `/${rest.join('/')}`) return;
+                entryPoint = route.base.slice(0, -(first.length + 1));
+                documented = services ? [...services] : [...accessList];
+            }
+
+            if (!document.info) {
+                throw new Error('OpenAPI: `info` is required (title and version): set it on the gateway, '
+                    + 'with ServiceManager.Configure, or with the Vite plugin\'s `openapi` option.');
+            }
+            // Only what this gateway exposes, whatever `services` lists, and only names that are
+            // registered (a service may still be loading).
+            documented = documented.filter((entry) => {
+                const ref = openAPIServiceRef(entry);
+                const name = typeof ref === 'string' ? ref : ref.name;
+                return accessList.has(name) && (typeof ref !== 'string' || ServiceManager.Get(ref) !== undefined);
+            });
+
+            const {createOpenAPIDocument} = await import('../openapi/index.js');
+            return Response.json(createOpenAPIDocument({...document, info: document.info, services: documented, entryPoint}));
+        };
+
         const handle: RequestHandler = async (event) => {
             try {
+                if (nameParam !== undefined) {
+                    const docs = await openAPIResponse(event);
+                    if (docs) return docs;
+                }
+
                 let service: Service;
                 try {
                     service = await serviceSelector(event);
@@ -1617,6 +1777,11 @@ export class ServiceManager {
                 }
 
                 if (!accessList.has(service.name)) throw error(403, {message: 'Service is not accessible'});
+
+                if (nameParam === undefined) {
+                    const docs = await openAPIResponse(event, service);
+                    if (docs) return docs;
+                }
 
                 if (!service.route) throw error(503, {message: `Service '${service.name}' has no route handler`});
 
