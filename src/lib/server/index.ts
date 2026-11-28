@@ -23,6 +23,7 @@ import {
     type StandardSchemaV1
 } from './helpers/schema.js';
 import {json, type TypedResponse} from './helpers/utils.js';
+import type {GatewayOpenAPIOptions, OpenAPIOptions} from '../openapi/index.js';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -320,6 +321,26 @@ export interface GatewayOptions {
      * Services reachable through this gateway. Equivalent to calling `access(...)` afterwards.
      */
     access?: ReadonlyArray<keyof App.Services>;
+    /**
+     * Serve an OpenAPI document of the exposed services from this gateway, at `openapi.json`
+     * next to them (see {@link GatewayOpenAPIOptions}). It is answered before any service runs,
+     * so the service's own pre-hooks (such as authentication) don't apply to it.
+     *
+     * Merged over the app-wide settings of {@link ServiceManager.Configure} (or the Vite plugin's
+     * `openapi` option); `false` turns the document off for this gateway.
+     */
+    openapi?: GatewayOpenAPIOptions | false;
+}
+
+/**
+ * App-wide settings, see {@link ServiceManager.Configure}.
+ */
+export interface ServiceManagerConfig {
+    /**
+     * Serve an OpenAPI document from every gateway (see {@link GatewayOptions.openapi}).
+     * The Vite plugin's `openapi` option sets this from `virtual:service-manager`.
+     */
+    openapi?: GatewayOpenAPIOptions | false;
 }
 
 /**
@@ -964,7 +985,9 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
     private register(method: RequestMethods, path: string, schemasOrHandler: any, maybeHandler?: any): any {
         if (typeof schemasOrHandler === 'function') return this.addHandler(method, path, schemasOrHandler);
         const schemas = schemasOrHandler as RouteSchemas;
-        return this.addHandler(method, path, withSchemas(schemas, maybeHandler), false, schemas);
+        // Docs alone (`{ openapi }`) need no validation wrapper.
+        const validates = Boolean(schemas.params || schemas.query || schemas.body);
+        return this.addHandler(method, path, validates ? withSchemas(schemas, maybeHandler) : maybeHandler, false, schemas);
     }
 
     /**
@@ -1284,6 +1307,7 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
 export class ServiceManager {
     private static readonly instance = new ServiceManager();
     private static anonAccessKeyCounter = 0;
+    private config: ServiceManagerConfig = {};
     private readonly services = new Map<string, Service>();
     private readonly loadingPromises = new Map<string, Promise<void>>();
 
@@ -1514,6 +1538,28 @@ export class ServiceManager {
     /**
      * A registered service definition by name, or `undefined`.
      */
+    /**
+     * Set app-wide settings, such as serving an OpenAPI document from every gateway. Each call
+     * merges into the current settings (an `openapi` object into the current one), so the Vite
+     * plugin's settings can be extended in `hooks.server.ts`, e.g. with a `toJSONSchema` converter.
+     *
+     * ```ts
+     * ServiceManager.Configure({ openapi: { info: { title: 'API', version: '1.0.0' } } });
+     * ```
+     */
+    static Configure(config: ServiceManagerConfig): void {
+        const current = ServiceManager.instance.config;
+        const openapi = config.openapi && current.openapi
+            ? {...current.openapi, ...config.openapi}
+            : config.openapi === undefined ? current.openapi : config.openapi;
+        ServiceManager.instance.config = {...current, ...config, openapi};
+    }
+
+    /** The settings of {@link ServiceManager.Configure}. */
+    static get Config(): Readonly<ServiceManagerConfig> {
+        return ServiceManager.instance.config;
+    }
+
     static Get<T extends keyof App.Services>(name: T): App.Services[T] | undefined;
     static Get(name: string): Service | undefined;
     static Get(name: string): Service | undefined {
@@ -1604,8 +1650,44 @@ export class ServiceManager {
             for (const name of options.access) accessList.add(name as string);
         }
 
+        /** The OpenAPI document, when `event` asks for it (see {@link GatewayOptions.openapi}). */
+        const openAPIResponse = async (event: RequestEvent): Promise<Response | undefined> => {
+            if (event.request.method !== 'GET' && event.request.method !== 'HEAD') return;
+            // Read per request: Configure() may run after this gateway is created (or on HMR).
+            const shared = instance.config.openapi;
+            const settings = options.openapi === false ? undefined
+                : options.openapi ? {...(shared || {}), ...options.openapi} as GatewayOpenAPIOptions
+                : shared || undefined;
+            if (!settings) return;
+            const {path = 'openapi.json', services, ...document} = settings;
+            if (!document.info) throw new Error('OpenAPI: `info` is required (title and version).');
+            const {route} = ServiceManager.createServiceRequest(event);
+            let documented: OpenAPIOptions['services'];
+            let entryPoint: string | undefined;
+
+            if (options.selector) {
+                // One service mounted here: the document sits among its routes.
+                if (route.service !== `/${path}`) return;
+                const service = await options.selector(event);
+                // Not exposed here: let the normal handling answer (403).
+                if (!accessList.has(service.name)) return;
+                documented = services ?? [{service, path: route.base}];
+            } else {
+                // `[service_name]` gateway: the document takes the place of a service name.
+                if (route.service !== '/' || !route.base.endsWith(`/${path}`)) return;
+                entryPoint = route.base.slice(0, -(path.length + 1));
+                documented = services ?? [...accessList].filter((name) => ServiceManager.Get(name));
+            }
+
+            const {createOpenAPIDocument} = await import('../openapi/index.js');
+            return Response.json(createOpenAPIDocument({...document, info: document.info, services: documented, entryPoint}));
+        };
+
         const handle: RequestHandler = async (event) => {
             try {
+                const docs = await openAPIResponse(event);
+                if (docs) return docs;
+
                 let service: Service;
                 try {
                     service = await serviceSelector(event);

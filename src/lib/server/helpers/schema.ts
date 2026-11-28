@@ -43,8 +43,54 @@ export declare namespace StandardSchemaV1 {
     export type InferOutput<Schema extends StandardSchemaV1> = NonNullable<Schema['~standard']['types']>['output'];
 }
 
+/** A JSON Schema object (draft 2020-12, as used by OpenAPI 3.1). */
+export type JSONSchema = Record<string, any>;
+
+/** A schema for documentation: a Standard Schema (converted to JSON Schema) or JSON Schema as is. */
+export type DocSchema = StandardSchemaV1 | JSONSchema;
+
+/** A documented response: its description, or a description with a body schema. */
+export type RouteDocsResponse =
+    | string
+    | {
+          readonly description: string;
+          readonly schema?: DocSchema;
+          /** @default 'application/json' */
+          readonly contentType?: string;
+      };
+
 /**
- * Schemas validating the parts of a request before a route handler runs.
+ * OpenAPI documentation of a route. Only read by the OpenAPI generator; it changes nothing at
+ * runtime. Useful where a route has no schemas (input parsed by hand) or for what schemas can't
+ * say: summaries, responses, security.
+ */
+export interface RouteDocs {
+    readonly summary?: string;
+    readonly description?: string;
+    /** Replaces the service tag. */
+    readonly tags?: ReadonlyArray<string>;
+    readonly operationId?: string;
+    readonly deprecated?: boolean;
+    /** Security requirements of this operation; `[]` marks it public under a document-wide `security`. */
+    readonly security?: ReadonlyArray<Readonly<Record<string, ReadonlyArray<string>>>>;
+    /** Request body, for routes that don't validate one with a `body` schema. */
+    readonly body?: {
+        readonly schema: DocSchema;
+        readonly description?: string;
+        /** @default true */
+        readonly required?: boolean;
+        /** @default 'application/json' */
+        readonly contentType?: string | ReadonlyArray<string>;
+    };
+    /** Responses by status code (or `default`); replaces the generic `200`. */
+    readonly responses?: Readonly<Record<string, RouteDocsResponse>>;
+    /** Leave the route out of the document. */
+    readonly hidden?: boolean;
+}
+
+/**
+ * Schemas validating the parts of a request before a route handler runs, and the route's
+ * OpenAPI documentation.
  */
 export interface RouteSchemas {
     /** Validates route params (after matching). */
@@ -53,7 +99,12 @@ export interface RouteSchemas {
     readonly query?: StandardSchemaV1;
     /** Validates the request body: parsed JSON, form data as an object, or text. */
     readonly body?: StandardSchemaV1;
+    /** OpenAPI documentation (see {@link RouteDocs}); not used at runtime. */
+    readonly openapi?: RouteDocs;
 }
+
+/** The parts of a request that schemas validate. */
+export type SchemaPart = 'params' | 'query' | 'body';
 
 /** Output type of an optional schema, or `Fallback` when absent. */
 export type SchemaOutput<S, Fallback = undefined> = S extends StandardSchemaV1 ? StandardSchemaV1.InferOutput<S> : Fallback;
@@ -65,7 +116,7 @@ export type SchemaInput<S, Fallback = undefined> = S extends StandardSchemaV1 ? 
  */
 export class SchemaValidationError extends Error {
     constructor(
-        public readonly part: keyof RouteSchemas,
+        public readonly part: SchemaPart,
         public readonly issues: ReadonlyArray<StandardSchemaV1.Issue>
     ) {
         super(`Invalid request ${part}`);
@@ -91,7 +142,7 @@ export class SchemaValidationError extends Error {
  * Validate a value with a Standard Schema, throwing {@link SchemaValidationError} on failure.
  */
 export const validateSchema = async <S extends StandardSchemaV1>(
-    part: keyof RouteSchemas,
+    part: SchemaPart,
     schema: S,
     value: unknown
 ): Promise<StandardSchemaV1.InferOutput<S>> => {

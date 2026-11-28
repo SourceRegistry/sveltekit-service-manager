@@ -1,22 +1,37 @@
 import type {RequestHandler} from '@sveltejs/kit';
 import {ServiceManager, ServiceRouter, type RequestMethods, type Service} from '../server/index.js';
-import type {RouteSchemas, StandardSchemaV1} from '../server/helpers/schema.js';
+import type {
+    DocSchema,
+    JSONSchema,
+    RouteDocs,
+    RouteDocsResponse,
+    RouteSchemas,
+    StandardSchemaV1
+} from '../server/helpers/schema.js';
 
-/** A JSON Schema object (draft 2020-12, as used by OpenAPI 3.1). */
-export type JSONSchema = Record<string, any>;
+export type {DocSchema, JSONSchema, RouteDocs, RouteDocsResponse};
+
+type SecurityRequirement = Record<string, string[]>;
 
 /** Minimal OpenAPI 3.1 document shape produced by {@link createOpenAPIDocument}. */
 export interface OpenAPIDocument {
     openapi: '3.1.0';
-    info: { title: string; version: string; description?: string };
+    info: { title: string; version: string; description?: string; [key: string]: unknown };
     servers?: { url: string; description?: string }[];
+    security?: SecurityRequirement[];
     paths: Record<string, Record<string, OpenAPIOperation>>;
+    components?: Record<string, Record<string, unknown>>;
     tags?: { name: string; description?: string }[];
+    externalDocs?: { url: string; description?: string };
 }
 
 export interface OpenAPIOperation {
     operationId: string;
     tags: string[];
+    summary?: string;
+    description?: string;
+    deprecated?: boolean;
+    security?: SecurityRequirement[];
     parameters?: {
         name: string;
         in: 'path' | 'query';
@@ -24,28 +39,74 @@ export interface OpenAPIOperation {
         schema: JSONSchema;
         description?: string;
     }[];
-    requestBody?: { required: boolean; content: Record<string, { schema: JSONSchema }> };
+    requestBody?: { required: boolean; description?: string; content: Record<string, { schema: JSONSchema }> };
     responses: Record<string, { description: string; content?: Record<string, { schema: JSONSchema }> }>;
+}
+
+type ServiceRef = Service<string, any, any> | (keyof App.Services & string) | string;
+
+/** A service mounted somewhere else than `<entryPoint>/<name>`. */
+export interface OpenAPIServiceMount {
+    readonly service: ServiceRef;
+    /**
+     * Path the service's routes are served under, such as `/api/v1` for a service mounted with
+     * `ServiceManager.Base()` in `src/routes/api/v1/[...catch]/+server.ts`.
+     */
+    readonly path: string;
+    /** Tag of its operations (routes can override it with `openapi.tags`). @default the service name */
+    readonly tag?: string;
 }
 
 export interface OpenAPIOptions {
     info: OpenAPIDocument['info'];
     servers?: OpenAPIDocument['servers'];
     /**
-     * Services to document: service definitions or registered service names.
-     * Only `ServiceRouter` routes can be documented. Be explicit, since this is public API surface.
+     * Services to document: service definitions, registered service names, or mounts for services
+     * served under a path of their own. Only `ServiceRouter` routes can be documented. Be
+     * explicit, since this is public API surface.
      */
-    services: ReadonlyArray<Service<string, any, any> | (keyof App.Services & string) | string>;
+    services: ReadonlyArray<ServiceRef | OpenAPIServiceMount>;
     /**
      * Gateway path services are mounted under.
      * @default '/api/v1/services'
      */
     entryPoint?: string;
     /**
+     * Reusable components (`securitySchemes`, `schemas`, `responses`, ...), copied into the
+     * document. Route docs can point at them with `{ $ref: '#/components/...' }`.
+     */
+    components?: OpenAPIDocument['components'];
+    /** Security requirements of every operation; a route's `openapi.security` replaces them. */
+    security?: OpenAPIDocument['security'];
+    /** Tag descriptions, merged with the generated tags by name and kept first, in this order. */
+    tags?: OpenAPIDocument['tags'];
+    externalDocs?: OpenAPIDocument['externalDocs'];
+    /**
      * Convert a schema to JSON Schema when it doesn't implement Standard JSON Schema
      * (`schema['~standard'].jsonSchema`), e.g. `@valibot/to-json-schema`'s `toJsonSchema`.
      */
     toJSONSchema?: (schema: StandardSchemaV1, io: 'input' | 'output') => JSONSchema | undefined;
+}
+
+/**
+ * The `openapi` option of a gateway ({@link GatewayOptions}): the gateway serves the document at
+ * `path`, next to the services it exposes, with paths matching where they are mounted.
+ */
+export interface GatewayOpenAPIOptions extends Omit<OpenAPIOptions, 'services' | 'entryPoint' | 'info'> {
+    /** Required here or in the app-wide settings ({@link ServiceManager.Configure}). */
+    info?: OpenAPIOptions['info'];
+    /**
+     * Last path segment the document is served at, next to the services: `/api/v1/openapi.json`
+     * for a single-service `Base(() => Api)` in `api/v1/[...catch]`, or
+     * `/api/v1/services/openapi.json` for a `[service_name]` gateway.
+     * @default 'openapi.json'
+     */
+    path?: string;
+    /**
+     * Services to document. Defaults to the gateway's selected service (custom `selector`) or its
+     * access list (`[service_name]` gateway), mounted where the gateway serves them.
+     */
+    services?: OpenAPIOptions['services'];
 }
 
 interface StandardJSONSchemaProps {
@@ -77,6 +138,36 @@ const schemaToJSON = (
 const stripMeta = (schema: JSONSchema): JSONSchema => {
     const {$schema: _schema, ...rest} = schema;
     return rest;
+};
+
+const isStandardSchema = (schema: DocSchema): schema is StandardSchemaV1 =>
+    typeof (schema as StandardSchemaV1)['~standard']?.validate === 'function';
+
+/** JSON Schema for a documentation schema: Standard Schemas are converted, JSON Schema is used as is. */
+const docSchemaToJSON = (schema: DocSchema, convert: OpenAPIOptions['toJSONSchema']): JSONSchema =>
+    isStandardSchema(schema) ? schemaToJSON(schema, convert) ?? {} : schema;
+
+const toList = (value: string | ReadonlyArray<string> | undefined, fallback: string): string[] =>
+    value === undefined ? [fallback] : typeof value === 'string' ? [value] : [...value];
+
+const docResponse = (response: RouteDocsResponse, convert: OpenAPIOptions['toJSONSchema']) => {
+    if (typeof response === 'string') return {description: response};
+    const {description, schema, contentType = 'application/json'} = response;
+    return schema
+        ? {description, content: {[contentType]: {schema: docSchemaToJSON(schema, convert)}}}
+        : {description};
+};
+
+const resolveService = (entry: ServiceRef | OpenAPIServiceMount, entryPoint: string) => {
+    const mount = typeof entry === 'object' && 'path' in entry && 'service' in entry ? entry : undefined;
+    const ref = mount ? mount.service : (entry as ServiceRef);
+    const service = typeof ref === 'string' ? ServiceManager.Get(ref as string) as Service | undefined : ref;
+    if (!service) throw new Error(`OpenAPI: service '${String(ref)}' is not registered.`);
+    return {
+        service,
+        basePath: mount ? mount.path.replace(/\/$/, '') : `${entryPoint}/${service.name}`,
+        tag: mount?.tag ?? service.name
+    };
 };
 
 interface CollectedRoute {
@@ -172,36 +263,57 @@ const VALIDATION_ERROR_SCHEMA: JSONSchema = {
  *
  * Paths, methods and path params come from the routes. Query params and request bodies are
  * described from route schemas when they can be turned into JSON Schema (see `toJSONSchema`).
- * Response bodies are not described.
+ * Summaries, descriptions, response bodies, security and bodies of routes without a `body`
+ * schema come from each route's `openapi` docs ({@link RouteDocs}).
  */
 export const createOpenAPIDocument = (options: OpenAPIOptions): OpenAPIDocument => {
     const entryPoint = (options.entryPoint ?? '/api/v1/services').replace(/\/$/, '');
+    const convert = options.toJSONSchema;
     const doc: OpenAPIDocument = {
         openapi: '3.1.0',
         info: options.info,
         ...(options.servers ? {servers: options.servers} : {}),
+        ...(options.security ? {security: options.security} : {}),
         paths: {},
-        tags: []
+        ...(options.components ? {components: options.components} : {}),
+        tags: [...(options.tags ?? [])],
+        ...(options.externalDocs ? {externalDocs: options.externalDocs} : {})
+    };
+    const addTag = (name: string) => {
+        if (!doc.tags!.some((tag) => tag.name === name)) doc.tags!.push({name});
     };
 
     for (const entry of options.services) {
-        const service = typeof entry === 'string' ? ServiceManager.Get(entry as string) as Service | undefined : entry;
-        if (!service) throw new Error(`OpenAPI: service '${String(entry)}' is not registered.`);
+        const {service, basePath, tag} = resolveService(entry, entryPoint);
         if (!(service.route instanceof ServiceRouter)) continue;
 
-        doc.tags!.push({name: service.name});
-
         for (const route of collectRoutes(service.route)) {
-            const paramsSchema = schemaToJSON(route.schemas?.params, options.toJSONSchema);
-            const querySchema = schemaToJSON(route.schemas?.query, options.toJSONSchema);
-            const bodySchema = schemaToJSON(route.schemas?.body, options.toJSONSchema);
+            const docs: RouteDocs = route.schemas?.openapi ?? {};
+            if (docs.hidden) continue;
 
-            for (const variant of toOpenAPIPaths(route.path)) {
-                const fullPath = `${entryPoint}/${service.name}${variant.path === '/' ? '' : variant.path}`;
+            const paramsSchema = schemaToJSON(route.schemas?.params, convert);
+            const querySchema = schemaToJSON(route.schemas?.query, convert);
+            const bodySchema = schemaToJSON(route.schemas?.body, convert);
+            const tags = docs.tags ? [...docs.tags] : [tag];
+            tags.forEach(addTag);
+
+            const variants = toOpenAPIPaths(route.path);
+            for (const [index, variant] of variants.entries()) {
+                const fullPath = `${basePath}${variant.path === '/' ? '' : variant.path}` || '/';
+                // A custom id names the first path; the ones an optional segment adds get its params.
+                const id = docs.operationId
+                    ? index === 0 ? docs.operationId : `${docs.operationId}_${variant.params.map((param) => param.name).join('_')}`
+                    : operationId(service.name, route.method, variant.path);
                 const operation: OpenAPIOperation = {
-                    operationId: operationId(service.name, route.method, variant.path),
-                    tags: [service.name],
-                    responses: {'200': {description: 'Successful response'}}
+                    operationId: id,
+                    tags,
+                    ...(docs.summary ? {summary: docs.summary} : {}),
+                    ...(docs.description ? {description: docs.description} : {}),
+                    ...(docs.deprecated ? {deprecated: true} : {}),
+                    ...(docs.security ? {security: docs.security.map((req) => ({...req}) as SecurityRequirement)} : {}),
+                    responses: docs.responses
+                        ? Object.fromEntries(Object.entries(docs.responses).map(([status, response]) => [status, docResponse(response, convert)]))
+                        : {'200': {description: 'Successful response'}}
                 };
 
                 const parameters: NonNullable<OpenAPIOperation['parameters']> = variant.params.map(({name}) => ({
@@ -222,11 +334,21 @@ export const createOpenAPIDocument = (options: OpenAPIOptions): OpenAPIDocument 
                 if (bodySchema) {
                     operation.requestBody = {
                         required: true,
+                        ...(docs.body?.description ? {description: docs.body.description} : {}),
                         content: {
                             'application/json': {schema: bodySchema},
                             'application/x-www-form-urlencoded': {schema: bodySchema},
                             'multipart/form-data': {schema: bodySchema}
                         }
+                    };
+                } else if (docs.body) {
+                    const schema = docSchemaToJSON(docs.body.schema, convert);
+                    operation.requestBody = {
+                        required: docs.body.required ?? true,
+                        ...(docs.body.description ? {description: docs.body.description} : {}),
+                        content: Object.fromEntries(
+                            toList(docs.body.contentType, 'application/json').map((type) => [type, {schema}])
+                        )
                     };
                 } else if (route.isAction) {
                     operation.requestBody = {
@@ -238,7 +360,8 @@ export const createOpenAPIDocument = (options: OpenAPIOptions): OpenAPIDocument 
                     };
                 }
 
-                if (route.schemas && (route.schemas.params || route.schemas.query || route.schemas.body)) {
+                const validates = route.schemas && (route.schemas.params || route.schemas.query || route.schemas.body);
+                if (validates && !operation.responses['400']) {
                     operation.responses['400'] = {
                         description: 'Request validation failed',
                         content: {'application/json': {schema: VALIDATION_ERROR_SCHEMA}}
