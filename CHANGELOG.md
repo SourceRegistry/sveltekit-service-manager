@@ -1,3 +1,10 @@
+## [3.1.1](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.1.0...v3.1.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **router:** answer with a Response thrown by a route handler ([55c7897](https://github.com/SourceRegistry/sveltekit-service-manager/commit/55c7897c8a2ee6e89ba73c2581434c641ce5187b))
+
 # [3.1.0](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.0.0...v3.1.0) (2026-11-21)
 
 
