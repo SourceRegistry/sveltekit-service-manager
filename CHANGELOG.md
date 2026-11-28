@@ -1,3 +1,15 @@
+# [3.2.0](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.1.1...v3.2.0) (2026-11-28)
+
+
+### Bug Fixes
+
+* **openapi:** make gateway documents opt-in and address review findings ([571ca83](https://github.com/SourceRegistry/sveltekit-service-manager/commit/571ca832d557ba2546730394e5ef4ba915d240dd))
+
+
+### Features
+
+* **openapi:** route docs, gateway-served documents and a Vite option ([6356666](https://github.com/SourceRegistry/sveltekit-service-manager/commit/6356666e574c1fa2795fbe8f6dd3999967eaeaf0))
+
 ## [3.1.1](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.1.0...v3.1.1) (2026-11-28)
 
 
