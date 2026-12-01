@@ -885,15 +885,27 @@ export class ServiceRouter<Routes extends RouteDefs = {}, Ctx = {}> {
     }
 
     /**
-     * Register one handler for all HTTP methods.
+     * Register one handler for several HTTP methods (all of them by default):
+     * `(path, handler, methods?)` or `(path, schemas, handler, methods?)`.
+     * The schemas (and `openapi` docs) apply to every method.
      */
     USE<Path extends string, Out = Response, M extends RequestMethods = RequestMethods>(
         path: Path,
         handler: RouteHandler<Path, {}, Out, Ctx>,
-        methods: M[] = ['GET', 'PUT', 'POST', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'] as M[]
-    ): ServiceRouter<Routes & RouteEntry<M, Path, {}, Out>, Ctx> {
-        for (const method of methods) this.addHandler(method, path, handler);
-        return this as any;
+        methods?: M[]
+    ): ServiceRouter<Routes & RouteEntry<M, Path, {}, Out>, Ctx>;
+    USE<Path extends string, const S extends RouteSchemas, Out = Response, M extends RequestMethods = RequestMethods>(
+        path: Path,
+        schemas: S,
+        handler: RouteHandler<Path, S, Out, Ctx>,
+        methods?: M[]
+    ): ServiceRouter<Routes & RouteEntry<M, Path, S, Out>, Ctx>;
+    USE(path: string, a: any, b?: any, c?: any): any {
+        const [schemas, handler, methods] = typeof a === 'function' ? [undefined, a, b] : [a as RouteSchemas, b, c];
+        const wrapped = schemas && (schemas.params || schemas.query || schemas.body) ? withSchemas(schemas, handler) : handler;
+        const all: RequestMethods[] = ['GET', 'PUT', 'POST', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
+        for (const method of (methods as RequestMethods[] | undefined) ?? all) this.addHandler(method, path, wrapped, false, schemas);
+        return this;
     }
 
     /**
