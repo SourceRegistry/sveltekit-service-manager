@@ -627,6 +627,7 @@ Router()
 | `hidden` | Leaves the route out. |
 
 - **Schemas.** A Standard Schema's own [Standard JSON Schema](https://standardschema.dev) support is used when present (Zod 4.2+, ArkType). Otherwise `toJSONSchema` runs, and without a converter the schema is `{}`. Plain JSON Schema objects are used as is.
+- **One handler, several methods.** `USE(path, { openapi }, handler, methods?)` documents the route under each method it registers. Without `methods` that is all seven, `HEAD` and `OPTIONS` included, so list the ones the document should show.
 - **Skipped services.** Services whose `route` is not a `ServiceRouter` are left out.
 
 ## Node Adapters
