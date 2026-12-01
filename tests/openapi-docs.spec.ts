@@ -176,6 +176,23 @@ describe("OpenAPI route docs", () => {
         expect(res.status).toBe(200);
         expect(await res.text()).toBe("{not json");
     });
+
+    it("documents and validates USE routes under each of their methods", async () => {
+        const router = Router()
+            .USE("/proxy", { openapi: { summary: "Proxy" } }, ({ request }) => new Response(request.method), ["GET", "POST"])
+            .USE("/echo", { query: v.object({ q: v.string() }) }, ({ query }) => {
+                expectTypeOf(query).toEqualTypeOf<{ q: string }>();
+                return json(query);
+            });
+
+        const doc = createOpenAPIDocument({ info, services: [{ service: defineService({ name: "use", route: router }), path: "/u" }] });
+        expect(Object.keys(doc.paths["/u/proxy"]!).sort()).toEqual(["get", "post"]);
+        expect((doc.paths["/u/proxy"] as any).post.summary).toBe("Proxy");
+
+        expect(await (await router.request("/proxy", { method: "POST" })).text()).toBe("POST");
+        expect((await router.request("/echo", { method: "PUT" })).status).toBe(400);
+        expect(await (await router.request("/echo?q=hi", { method: "DELETE" })).json()).toEqual({ q: "hi" });
+    });
 });
 
 describe("OpenAPI from a gateway", () => {

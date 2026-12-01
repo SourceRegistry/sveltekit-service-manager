@@ -184,7 +184,7 @@ export const router = Router()
 
 More specific routes win, regardless of registration order: static segments beat matcher params, which beat plain params, which beat optional and rest params.
 
-Supported methods: `GET`, `PUT`, `POST`, `DELETE`, `HEAD`, `PATCH`, `OPTIONS`. `USE(path, handler, methods?)` registers one handler for multiple methods. Like SvelteKit, a `HEAD` request with no `HEAD` route is answered by the matching `GET` route, without a body. A path that exists under other methods gets `405` with an `Allow` header, and `OPTIONS` gets `204` with `Allow`.
+Supported methods: `GET`, `PUT`, `POST`, `DELETE`, `HEAD`, `PATCH`, `OPTIONS`. `USE(path, handler, methods?)` registers one handler for multiple methods (all by default); `USE(path, schemas, handler, methods?)` adds schemas and `openapi` docs that apply to each of them. Like SvelteKit, a `HEAD` request with no `HEAD` route is answered by the matching `GET` route, without a body. A path that exists under other methods gets `405` with an `Allow` header, and `OPTIONS` gets `204` with `Allow`.
 
 ### Param matchers
 
