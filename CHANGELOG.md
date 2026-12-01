@@ -1,3 +1,10 @@
+# [3.3.0](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.2.0...v3.3.0) (2026-12-01)
+
+
+### Features
+
+* **router:** accept schemas and openapi docs in USE ([45ad7c5](https://github.com/SourceRegistry/sveltekit-service-manager/commit/45ad7c5bac172bab8b8aee5e3c86f5ac09710fe5))
+
 # [3.2.0](https://github.com/SourceRegistry/sveltekit-service-manager/compare/v3.1.1...v3.2.0) (2026-11-28)
 
 
